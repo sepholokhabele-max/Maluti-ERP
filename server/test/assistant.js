@@ -7,6 +7,7 @@ const assert = require('assert');
 delete process.env.DB_NAME;
 process.env.MALUTI_DATA_DIR = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'serp-test-'));
 const DB = { host: process.env.DB_HOST || 'localhost', port: 3306, user: process.env.DB_USER || 'erp', password: process.env.DB_PASSWORD || 'erp123', database: 'maluti_assistant' };
+delete process.env.DB_HOST; delete process.env.DB_USER; delete process.env.DB_PASSWORD; // so /db-config isn't locked
 let base, token;
 const ok = m => console.log('  ✓', m);
 async function api(method, url, body, expectFail, tok = token) {

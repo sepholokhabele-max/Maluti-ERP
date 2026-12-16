@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 env:
   MYSQL_VERSION: '8.4.13'   # MySQL 8.4 LTS bundled in the 64-bit edition
@@ -112,3 +113,9 @@ jobs:
           name: S-ERP ${{ needs.check.outputs.version }}
           body_path: CHANGELOG-latest.md
           files: dist/release/${{ needs.check.outputs.version }}/*
+      - name: Build the Android app and attach it to this release
+        if: needs.check.outputs.release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build-android.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"

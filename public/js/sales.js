@@ -10,7 +10,7 @@ const st = (s, expired) => expired ? badge('expired', 'cancelled') : badge(STATU
 export async function quotes(view) {
   const stage = query().stage || 'quotes';
   const [rows, sm] = await Promise.all([GET('/sales?stage=' + stage), GET('/sales/summary')]);
-  view.innerHTML = page('Quotations & sales orders', `<a class="btn" href="#/promotions">🏷 Promotions</a><a class="btn btn-primary" href="#/quote/new">＋ New quotation</a>`, `
+  view.innerHTML = page('Quotations & sales orders', `<a class="btn" href="#/promotions">🏷 Promotions</a><a class="btn" href="#/calculator">🧮 Materials calculator</a><a class="btn btn-primary" href="#/quote/new">＋ New quotation</a>`, `
     <div class="cols cols-4" style="margin-bottom:14px">
       <div class="kpi"><div class="label">Open quotations</div><div class="value">${sm.open_quotes}</div><div class="hint">${money(sm.open_quotes_value)}</div></div>
       <div class="kpi"><div class="label">Orders to invoice</div><div class="value">${sm.to_invoice}</div><div class="hint">${money(sm.to_invoice_value)}</div></div>
@@ -30,7 +30,7 @@ function quoteDocHtml(o) {
     <table style="border:0"><tr><td style="border:0">${state.logo ? `<img src="${state.logo}" alt="" style="max-height:70px;max-width:220px;margin-bottom:6px"><br>` : ''}<h2 style="margin:0">${esc(c.name || '')}</h2>${esc(c.address || '')}<br>${esc(c.phone || '')} ${esc(c.email || '')}<br>${c.tax_number ? 'VAT: ' + esc(c.tax_number) : ''}</td>
     <td style="border:0" class="r"><h1>${title}</h1><b>${esc(o.number || o.quote_number || 'DRAFT')}</b><br>Date: ${d(o.order_date)}${o.valid_until && !o.number ? '<br>Valid until: ' + d(o.valid_until) : ''}${o.delivery_date ? '<br>Delivery: ' + d(o.delivery_date) : ''}${o.customer_ref ? '<br>Your ref: ' + esc(o.customer_ref) : ''}</td></tr></table>
     <p><b>For:</b><br>${esc(o.partner_name)}<br>${esc(o.partner_address || '')}<br>${esc(o.partner_phone || '')} ${esc(o.partner_email || '')}${o.partner_tax ? '<br>VAT: ' + esc(o.partner_tax) : ''}</p>
-    <table><tr><th>Description</th><th class="r">Qty</th><th class="r">Unit price</th><th class="r">Discount</th><th class="r">VAT %</th><th class="r">Amount</th></tr>
+    <table><tr><th>Description</th><th class="r">Qty</th><th class="r">Unit price${Number(o.prices_incl) ? ' (incl. VAT)' : ''}</th><th class="r">Discount</th><th class="r">VAT %</th><th class="r">Amount</th></tr>
     ${o.lines.map(l => `<tr><td>${esc(l.description)}${l.rule_name ? `<br><small style="color:#b45309">${esc(l.rule_name)}</small>` : ''}</td><td class="r">${qty(l.qty)}</td><td class="r">${money(l.unit_price)}</td><td class="r">${Number(l.discount_pct) ? Number(l.discount_pct) + '%' : ''}</td><td class="r">${qty(l.tax_rate)}</td><td class="r">${money(l.line_total)}</td></tr>`).join('')}
     ${Number(o.discount_total) ? `<tr><td colspan="5" class="r">You save</td><td class="r">${money(o.discount_total)}</td></tr>` : ''}
     <tr><td colspan="5" class="r">Subtotal (excl. VAT)</td><td class="r">${money(o.subtotal)}</td></tr><tr><td colspan="5" class="r">VAT</td><td class="r">${money(o.tax_total)}</td></tr>
@@ -61,6 +61,7 @@ export async function quoteForm(view, [idq]) {
   if (!isNew && ['quote', 'sent', 'confirmed'].includes(o.status)) acts.push('<button class="btn btn-danger" id="qCancel">Cancel</button>');
   if (!isNew && ['declined', 'cancelled'].includes(o.status)) acts.push('<button class="btn" id="qReopen">Reopen</button>');
   if (!isNew) acts.push('<button class="btn" id="qCopy">Duplicate</button>');
+  if (!isNew && o.calc_template_id) acts.push(`<a class="btn" href="#/calculator?from=${o.id}" title="Open what this quotation was worked out with, change it and make a new quotation">🧮 Recalculate</a>`);
   view.innerHTML = page(title, acts.join(''), `
     <div class="card"><div class="row" style="margin-bottom:10px">${isNew ? '' : st(o.status, o.expired)} <span class="muted">${o.number ? `from quotation ${esc(o.quote_number)}` : ''}</span></div>
       <div id="hdr">${formHtml([
@@ -69,7 +70,8 @@ export async function quoteForm(view, [idq]) {
         { key: 'order_date', label: 'Date', type: 'date' }, { key: 'valid_until', label: 'Valid until', type: 'date' },
         { key: 'delivery_date', label: 'Delivery / event date', type: 'date' }, { key: 'notes', label: 'Note on the document' },
         { key: 'terms', label: 'Terms & conditions', type: 'textarea', rows: 2, span: 2 }], { ...o, order_date: d(o.order_date), valid_until: d(o.valid_until), delivery_date: d(o.delivery_date) }, { ctx: 'quote' })}</div>
-      <h3 style="margin:16px 0 8px">Lines <small class="muted" style="font-weight:400">prices excl. VAT · promotions apply automatically</small></h3><div id="ql"></div></div>`);
+      <div class="row" style="margin:16px 0 8px;gap:14px"><h3 style="margin:0">Lines <small class="muted" style="font-weight:400" id="qVatNote">prices ${Number(o.prices_incl) ? 'incl.' : 'excl.'} VAT · promotions apply automatically</small></h3>
+        <label class="check small"><input type="checkbox" id="qIncl" ${Number(o.prices_incl) ? 'checked' : ''} ${editable ? '' : 'disabled'}> <span>Prices include VAT (like the till)</span></label></div><div id="ql"></div></div>`);
   if (!editable) $$('#hdr input, #hdr select, #hdr textarea').forEach(i => i.disabled = true);
   if (!isNew) filesCard('sale', o.id, 'Customer documents & files');
   const partnerOf = () => { const pid = Number($('#hdr [name=partner_id]').value); const c = customers.find(x => x.id === pid); return c ? { id: c.id, tags: c.tags } : null; };
@@ -81,7 +83,11 @@ export async function quoteForm(view, [idq]) {
       l.discount_pct = b.pct; l.rule_id = b.rule ? b.rule.id : null; l.rule_name = b.rule ? b.rule.name : null;
     }
   };
-  const calc = l => { const net = round2(Number(l.qty || 0) * Number(l.unit_price || 0) * (1 - Number(l.discount_pct || 0) / 100)); return { net, total: round2(net * (1 + Number(l.tax_rate || 0) / 100)) }; };
+  let incl = !!Number(o.prices_incl);
+  const calc = l => {
+    const gross = round2(Number(l.qty || 0) * Number(l.unit_price || 0) * (1 - Number(l.discount_pct || 0) / 100)), r = 1 + Number(l.tax_rate || 0) / 100;
+    return incl ? { net: round2(gross / r), total: gross } : { net: gross, total: round2(gross * r) };
+  };
   const draw = () => {
     if (editable) applyRules();
     const tot = lines.reduce((a, l) => { const c = calc(l); return { net: a.net + c.net, total: a.total + c.total }; }, { net: 0, total: 0 });
@@ -113,7 +119,7 @@ export async function quoteForm(view, [idq]) {
         const l = lines[Number(el.dataset.i)];
         l.product_id = el.value ? Number(el.value) : null;
         const p = pmap.get(l.product_id);
-        if (p) { l.description = p.name; l.tax_rate = Number(p.tax_rate ?? vat); l.unit_price = round2(Number(p.price) / (1 + l.tax_rate / 100)); l.manual = false; }
+        if (p) { l.description = p.name; l.tax_rate = Number(p.tax_rate ?? vat); l.unit_price = incl ? Number(p.price) : round2(Number(p.price) / (1 + l.tax_rate / 100)); l.manual = false; }
         draw();
       }; return; }
       el.oninput = () => {
@@ -129,7 +135,14 @@ export async function quoteForm(view, [idq]) {
   if (!lines.length && editable) lines.push({ product_id: null, description: '', qty: 1, unit_price: 0, discount_pct: 0, tax_rate: vat });
   draw();
   $('#hdr [name=partner_id]') && ($('#hdr [name=partner_id]').onchange = () => draw());
-  const body = () => ({ ...readForm($('#hdr'), [{ key: 'partner_id', type: 'select', numeric: true }, { key: 'customer_ref' }, { key: 'order_date' }, { key: 'valid_until' }, { key: 'delivery_date' }, { key: 'notes' }, { key: 'terms' }]),
+  // switching between prices with and without VAT keeps each line's amount
+  if ($('#qIncl') && editable) $('#qIncl').onchange = e => {
+    incl = e.target.checked;
+    for (const l of lines) { const r = 1 + Number(l.tax_rate || 0) / 100; l.unit_price = incl ? round2(Number(l.unit_price) * r) : Math.round(Number(l.unit_price) / r * 10000) / 10000; }
+    $('#qVatNote').textContent = `prices ${incl ? 'incl.' : 'excl.'} VAT · promotions apply automatically`;
+    draw();
+  };
+  const body = () => ({ ...readForm($('#hdr'), [{ key: 'partner_id', type: 'select', numeric: true }, { key: 'customer_ref' }, { key: 'order_date' }, { key: 'valid_until' }, { key: 'delivery_date' }, { key: 'notes' }, { key: 'terms' }]), prices_incl: incl ? 1 : 0,
     lines: lines.map(l => ({ product_id: l.product_id || null, description: l.description, qty: l.qty, unit_price: l.unit_price, discount_pct: l.discount_pct || 0, tax_rate: l.tax_rate, rule_id: l.manual ? null : l.rule_id })) });
   const on = (sel, fn) => { const el = $(sel); if (el) el.onclick = async () => { el.disabled = true; try { await fn(); } catch (e) { err(e); } el.disabled = false; }; };
   const reload = () => quoteForm(view, [String(o.id)]);

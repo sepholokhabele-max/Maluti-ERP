@@ -41,7 +41,7 @@ function crud(path, table, fields, { perm, readPerm, orderBy = 'id', search = []
   }));
 }
 
-crud('categories', 'categories', ['name', 'color', 'station', 'sort_order', 'active'], { perm: 'catalog', orderBy: 'sort_order', search: ['name'] });
+crud('categories', 'categories', ['name', 'color', 'station', 'sort_order', 'active', 'guest_menu'], { perm: 'catalog', orderBy: 'sort_order', search: ['name'] });
 crud('taxes', 'taxes', ['name', 'rate', 'price_includes_tax', 'active'], { perm: 'settings' });
 crud('partners', 'partners', ['name', 'is_customer', 'is_supplier', 'phone', 'email', 'address', 'tax_number', 'credit_limit', 'notes', 'active',
   'contact_person', 'birthday', 'tags', 'owner_id', 'marketing_opt_out'],

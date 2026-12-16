@@ -8,3 +8,6 @@ mobile/node_modules
 .git
 *.log
 config.json
+backups
+.env
+deploy

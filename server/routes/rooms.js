@@ -32,7 +32,8 @@ r.get('/rooms', R, ah(async (req, res) => {
       (SELECT b.id FROM bookings b WHERE b.room_id = x.id AND b.status = 'checked_in' LIMIT 1) occupied_by,
       (SELECT g.name FROM bookings b JOIN partners g ON g.id = b.guest_id WHERE b.room_id = x.id AND b.status = 'checked_in' LIMIT 1) guest_name,
       (SELECT b.check_out FROM bookings b WHERE b.room_id = x.id AND b.status = 'checked_in' LIMIT 1) leaves,
-      (SELECT b.id FROM bookings b WHERE b.room_id = x.id AND b.status = 'reserved' AND b.check_in = CURDATE() LIMIT 1) arriving
+      (SELECT b.id FROM bookings b WHERE b.room_id = x.id AND b.status = 'reserved' AND b.check_in = CURDATE() LIMIT 1) arriving,
+      (SELECT COUNT(*) FROM guest_requests q WHERE q.room_id = x.id AND q.status IN ('new','info') AND q.created_at > DATE_SUB(NOW(), INTERVAL 1 DAY)) guest_alerts
     FROM rooms x JOIN room_types t ON t.id = x.room_type_id ${req.query.all ? '' : 'WHERE x.active = 1'} ORDER BY x.name`);
   res.json(rows);
 }));

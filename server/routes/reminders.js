@@ -136,4 +136,4 @@ async function runAuto(force) {
 }
 r.post('/reminders/run-auto', requirePerm('settings'), ah(async (req, res) => res.json(await runAuto(true))));
 
-module.exports = { router: r, runAuto, overdue };
+module.exports = { router: r, runAuto, overdue, sendTo };

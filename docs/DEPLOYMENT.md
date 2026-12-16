@@ -38,18 +38,20 @@ S-ERP comes as one program that can be run in two ways. Both use the same screen
 5. To use your own MySQL server, replace `"db"` with `{ "host": "…", "port": 3306, "user": "…", "password": "…", "database": "maluti_erp" }`.
 
 ### Linux / cloud (Docker)
+Oracle Cloud (Always Free) or any Ubuntu server: one command does everything below – see [ORACLE-CLOUD.md](ORACLE-CLOUD.md).
 ```
-cp .env.example .env        # set the passwords, MALUTI_SETUP_KEY and PUBLIC_DOMAIN
-docker compose --profile https up -d
+cp .env.example .env        # set the passwords, MALUTI_SETUP_KEY, and TUNNEL_TOKEN (or PUBLIC_DOMAIN)
+docker compose --profile tunnel up -d      # Cloudflare Tunnel: no open ports
+# or: docker compose --profile https up -d # Caddy with your own domain and ports 80/443 open
 ```
-Caddy gets a free certificate for `PUBLIC_DOMAIN` automatically. Without Docker: `npm ci --omit=dev && npm run server` with the same environment variables (`DB_HOST`, `MALUTI_TLS_CERT`, `MALUTI_TLS_KEY`, `MALUTI_SETUP_KEY`…; see the top of `server/standalone.js`).
+With the tunnel, point the public hostname at `http://app:8069` in the Cloudflare dashboard. With Caddy, it gets a free certificate for `PUBLIC_DOMAIN` automatically. Without Docker: `npm ci --omit=dev && npm run server` with the same environment variables (`DB_HOST`, `MALUTI_TLS_CERT`, `MALUTI_TLS_KEY`, `MALUTI_SETUP_KEY`…; see the top of `server/standalone.js`).
 
 ## Signing in from anywhere
 
 Choose one way in:
 
 * **Private network (VPN)**: Tailscale, WireGuard or your company VPN on the server and on staff laptops and phones. Nothing is opened to the internet. Works with option 1 and 2.
-* **Secure tunnel**: Cloudflare Tunnel (`cloudflared`) on the server PC gives an https address such as `https://erp.yourcompany.co.ls` without changing the router. Works with option 1 and 2.
+* **Cloudflare Tunnel (recommended, built in since 1.32)**: *Settings → Online access*. Paste the tunnel token from the Cloudflare dashboard and type your address (e.g. `erp.yourcompany.co.ls`); S-ERP downloads `cloudflared`, runs it, restarts it if it stops and starts it again with the computer. You get an https address without changing the router or opening ports. Works with option 1 and 2; in Docker use `docker compose --profile tunnel up -d` with `TUNNEL_TOKEN` in `.env`. It is also what WhatsApp (Thuso on WhatsApp) needs to reach S-ERP.
 * **Your own domain**: point a domain name at the server, open port 443 and use the built-in HTTPS or Caddy / IIS. Server edition.
 
 S-ERP always knows whether someone is in the office. It uses the office networks listed in *Settings → Access & security*; people coming through a tunnel, a proxy or the internet count as "away from the office". Away from the office:
@@ -63,3 +65,14 @@ S-ERP always knows whether someone is in the office. It uses the office networks
 * **Audit:** every sign-in, failed attempt and change is in the audit trail with its address.
 
 The *Access & security* page shows a checklist of what to finish before staff work from outside: HTTPS, the public address, two-step sign-in, no PIN from outside, idle sign-out, lock-out and daily backups.
+
+## Online and offline (1.32)
+
+S-ERP works in any web browser through the online address, and keeps working when the connection drops:
+
+* **In the office** (same network as the S-ERP computer) everything works without internet. Only services that need the internet at that moment wait and catch up by themselves: My Wallet / Smartel payments, airtime and electricity, RSL e-invoicing, SMS, email, WhatsApp and the AI assistant.
+* **A till in the browser that cannot reach S-ERP keeps selling.** Each till keeps its products, prices, payment methods and open session on the device. Quick sales are saved there (the receipt says *OFFLINE SALE*) and sent to S-ERP automatically when it can be reached again – each only once (its own reference), at the time it was made (reports and books use that time). A badge at the top shows how many are waiting; a sale S-ERP refuses (for example no session open any more) waits there for a manager to try again.
+  * Works offline: cash, card and mobile money with a typed reference, and customer accounts (the credit limit is checked when it is sent).
+  * Needs the connection: My Wallet / Smartel push payments, airtime and electricity, restaurant tables and bar tabs (several devices share them), opening or closing a session.
+  * Open each till once while connected so it has its copy. Through the https (online) address the app itself also opens with no connection at all; over plain `http://192.168…` an already open till keeps selling, but a reload needs the connection.
+  * An offline receipt has no RSL fiscal QR; reprint the tax receipt from *Sales & Sessions* once it has been sent.

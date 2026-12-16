@@ -1,0 +1,5 @@
+# server scripts must keep Unix line endings even when published from Windows
+*.sh text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+Dockerfile text eol=lf

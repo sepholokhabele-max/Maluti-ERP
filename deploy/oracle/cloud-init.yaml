@@ -1,0 +1,7 @@
+#cloud-config
+# Oracle Cloud: paste this under "Show advanced options → Management → Paste cloud-init script" when creating the
+# instance. S-ERP installs itself in about 10 minutes at https://<public-ip-with-dashes>.sslip.io
+# (see the address and the setup key with:  sudo cat /var/log/maluti-install.log | tail -30)
+# Choose a nicer address later:  sudo /opt/maluti-erp/deploy/oracle/install.sh --duckdns NAME --duckdns-token TOKEN
+runcmd:
+  - [ bash, -c, "curl -fsSL https://raw.githubusercontent.com/sepholokhabele-max/Maluti-ERP/main/deploy/oracle/install.sh | bash > /var/log/maluti-install.log 2>&1" ]

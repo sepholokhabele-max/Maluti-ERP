@@ -7,6 +7,7 @@ import { readWeight, scaleSupported, chooseScalePort } from './scale.js';
 import { agentDialog, requestPayment, isSmartelMethod, servicesHtml } from './smartelui.js';
 import { askMyWallet, isMyWalletMethod } from './mywalletui.js';
 import { waterTillDialog } from './waterui.js';
+import * as OFF from './offline.js';
 import { state, GET, POST, PUT, esc, $, $$, toast, err, can, money, qty as fq, round2, modal, confirmBox, promptBox, printHtml, dt, timeAgo, badge, setToken, debounce, today, hasMod } from './core.js';
 
 let S = null;
@@ -25,21 +26,35 @@ function orderTotals() {
   return { total: round2(total), tax: round2(tax), net: round2(total - tax), discount: round2(disc), items: S.order.lines.reduce((s, l) => s + (isWeighed(l) ? 1 : Number(l.qty)), 0) };
 }
 const smartelOn = () => !!(S && S.catalog && S.catalog.smartel && S.catalog.smartel.enabled && S.catalog.smartel.till_linked);
-const emptyOrder = (extra = {}) => ({ id: null, lines: [], partner_id: null, partner_name: null, table_id: null, table_name: null, tab_name: null, guests: 0, ...extra });
+const emptyOrder = (extra = {}) => ({ id: null, rev: null, lines: [], partner_id: null, partner_name: null, table_id: null, table_name: null, tab_name: null, guests: 0, ...extra });
 
 export async function start(terminalId) {
   document.onkeydown = null;
   if (!terminalId) return pickTerminal();
-  const [terms, catalog] = await Promise.all([GET('/pos/terminals'), GET('/pos/catalog?terminal_id=' + encodeURIComponent(terminalId))]);
+  // online: load from S-ERP and keep a copy on this device; no connection: sell from that copy
+  let terms, catalog, session = null, offline = false;
+  try {
+    [terms, catalog] = await Promise.all([GET('/pos/terminals'), GET('/pos/catalog?terminal_id=' + encodeURIComponent(terminalId))]);
+    const t0 = terms.find(t => String(t.id) === String(terminalId));
+    if (t0 && t0.open_session_id) session = await GET('/pos/sessions/' + t0.open_session_id);
+    OFF.saveTill(terminalId, { terms, catalog, session }).catch(() => {}); OFF.setOnline(true);
+  } catch (e) {
+    if (!OFF.isNetwork(e)) throw e;
+    const c = await OFF.loadTill(terminalId);
+    if (!c) throw new Error('S-ERP cannot be reached and this till has not been opened on this device before, so it cannot sell offline. Open it once while connected.');
+    ({ terms, catalog, session } = c); offline = true; OFF.setOnline(false);
+  }
+  OFF.startWatching();
   const terminal = terms.find(t => String(t.id) === String(terminalId));
   if (!terminal) { location.hash = '#/pos'; return; }
   state.company = catalog.company || state.company;
-  await ensureLogo();
-  S = { terminal, catalog, session: null, cat: null, search: '', view: terminal.mode === 'restaurant' ? 'floor' : terminal.mode === 'bar' ? 'tabs' : 'order',
-    order: emptyOrder(), sel: -1, floorIdx: 0, dirty: false };
-  if (terminal.open_session_id) S.session = await GET('/pos/sessions/' + terminal.open_session_id);
+  if (!offline) await ensureLogo();
+  S = { terminal, catalog, session, cat: null, search: '', view: terminal.mode === 'restaurant' ? 'floor' : terminal.mode === 'bar' ? 'tabs' : 'order',
+    order: emptyOrder(), sel: -1, floorIdx: 0, dirty: false, offline };
+  if (offline) { S.view = 'order'; toast(terminal.mode === 'retail' ? 'Offline: you can keep selling – sales are sent to S-ERP when the connection is back' : 'Offline: quick sales only – tables and tabs need the connection', 'info', 6000); }
   render();
-  if (!S.session) openSessionDialog();
+  if (!S.session) { if (offline) toast('No cashier session was open on this till – open one when the connection is back', 'err', 8000); else openSessionDialog(); }
+  if (!offline) startGuestAlerts();
   // barcode scanners type fast and end with Enter: keep focus on the search box in order view
   document.onkeydown = e => {
     if ($('.modal-backdrop')) return;
@@ -79,6 +94,7 @@ function render() {
       ${hasMod('water') && (can('water.vend') || can('water')) ? '<button class="btn" id="waterBtn">💧 Water</button>' : ''}
       ${S.catalog.smartel && S.catalog.smartel.quarantined ? '<span class="badge badge-overdue" title="Smartel is holding this till – call Smartel support">Till held by Smartel</span>' : ''}
       <span class="spacer"></span>
+      ${S.catalog.guest && S.catalog.guest.enabled ? `<button class="btn" id="gBtn" title="Guests ordering from their tables">🔔 <span id="gCnt">${guestCount() || ''}</span></button>` : ''}
       <span class="info">${sess ? `Session #${sess.id} · ${esc(state.user.name)}` : 'No session'}</span>
       <button class="btn" id="histBtn">History</button><button class="btn" id="clkBtn" title="Clock in / out for your shift">🕐</button>
       ${sess ? '<button class="btn" id="closeBtn">Close session</button>' : '<button class="btn" id="openBtn">Open session</button>'}
@@ -98,6 +114,7 @@ function render() {
   if ($('#closeBtn')) $('#closeBtn').onclick = closeSessionDialog;
   if ($('#openBtn')) $('#openBtn').onclick = openSessionDialog;
   if ($('#vasBtn')) $('#vasBtn').onclick = vasDialog;
+  if ($('#gBtn')) { $('#gBtn').onclick = () => guestAlertsDialog(); paintGuestBtn(); }
   if ($('#agentBtn')) $('#agentBtn').onclick = () => agentDialog(S, () => { if ($('#lines')) renderLines(); });
   if ($('#waterBtn')) $('#waterBtn').onclick = () => { if (!S.session) return openSessionDialog(); waterTillDialog(S.session.id); };
   if (S.view === 'floor') renderFloor();
@@ -122,8 +139,8 @@ async function renderFloor() {
   body.innerHTML = `<div class="floor">
     <div class="floor-tabs">${floors.map((x, i) => `<button class="btn ${x.id === f.id ? 'btn-primary' : ''}" data-f="${i}">${esc(x.name)}</button>`).join('')}
       <span class="spacer"></span><button class="btn" id="takeaway">🥡 Takeaway / quick sale</button></div>
-    <div class="tables">${f.tables.map(t => `<div class="rtable ${t.order_id ? 'busy' : ''}" data-t="${t.id}">
-      ${t.ready_items ? `<span class="ready">${t.ready_items} ready</span>` : ''}
+    <div class="tables">${f.tables.map(t => `<div class="rtable ${t.order_id ? 'busy' : ''} ${t.guest_alerts ? 'guest-alert' : ''}" data-t="${t.id}">
+      ${t.ready_items ? `<span class="ready">${t.ready_items} ready</span>` : ''}${t.guest_alerts ? `<span class="galert" title="Guest at this table needs you">🔔 ${t.guest_alerts}</span>` : ''}
       <div class="tn">${esc(t.name)}</div><div class="seats">${t.order_id ? `${t.guests || '-'} guests · ${timeAgo(t.order_opened)}` : `${t.seats} seats · free`}</div>
       ${t.order_id ? `<div class="who">${esc(t.waiter || '')}</div><div class="amt">${money(t.order_total)}</div>` : ''}
     </div>`).join('')}</div></div>`;
@@ -132,6 +149,7 @@ async function renderFloor() {
   $$('[data-t]').forEach(el => el.onclick = async () => {
     const t = f.tables.find(x => String(x.id) === el.dataset.t);
     if (!S.session) return openSessionDialog();
+    if (t.guest_alerts) return guestAlertsDialog(t.id);
     if (t.order_id) await loadOrder(t.order_id);
     else {
       const g = await promptBox(`Table ${t.name} — number of guests`, { label: 'Guests', value: String(Math.min(2, t.seats)), type: 'number' });
@@ -167,7 +185,7 @@ async function renderTabs() {
 
 async function loadOrder(id) {
   const o = await GET('/pos/orders/' + id);
-  S.order = { id: o.id, lines: o.lines.map(l => ({ ...l })), partner_id: o.partner_id, partner_name: o.partner_name, table_id: o.table_id, table_name: o.table_name,
+  S.order = { id: o.id, rev: o.rev, lines: o.lines.map(l => ({ ...l })), partner_id: o.partner_id, partner_name: o.partner_name, table_id: o.table_id, table_name: o.table_name,
     tab_name: o.tab_name, guests: o.guests, number: o.number };
   S.sel = -1; S.dirty = false; S.view = 'order'; render();
 }
@@ -376,9 +394,11 @@ function payloadLines() {
 
 async function persist(send) {
   const o = S.order;
-  const body = { session_id: S.session && S.session.id, mode: S.terminal.mode, table_id: o.table_id, tab_name: o.tab_name, partner_id: o.partner_id, guests: o.guests, lines: payloadLines(), send_to_kitchen: !!send };
-  const saved = o.id ? await PUT('/pos/orders/' + o.id, body) : await POST('/pos/orders', body);
-  S.order.id = saved.id; S.order.lines = saved.lines; S.dirty = false;
+  const body = { session_id: S.session && S.session.id, mode: S.terminal.mode, table_id: o.table_id, tab_name: o.tab_name, partner_id: o.partner_id, guests: o.guests, lines: payloadLines(), send_to_kitchen: !!send, rev: o.id ? o.rev : undefined };
+  let saved;
+  try { saved = o.id ? await PUT('/pos/orders/' + o.id, body) : await POST('/pos/orders', body); }
+  catch (e) { if (e.status === 409 && o.id) { await loadOrder(o.id); throw new Error(e.message); } throw e; }
+  S.order.id = saved.id; S.order.rev = saved.rev; S.order.lines = saved.lines; S.dirty = false;
   return saved;
 }
 
@@ -425,7 +445,13 @@ function customerDialog() {
 function methodsAllowed() {
   // on a Smartel till goods are paid by Cash, Card, MyWallet or Switch only (BR-05)
   if (smartelOn()) return S.catalog.methods.filter(m => m.kind === 'cash' || isSmartelMethod(m) || isMyWalletMethod(m));
-  return S.catalog.methods.filter(m => m.kind !== 'account' || S.order.partner_id);
+  return S.catalog.methods.filter(m => (m.kind !== 'account' || S.order.partner_id) && (!sellingOffline() || (OFF.worksOffline(m) && !isSmartelMethod(m) && !isMyWalletMethod(m))));
+}
+/** quick sale with no connection: only a new sale (not a table or tab, which other devices share) */
+const sellingOffline = () => !!(S && (S.offline || !OFF.isOnline()) && !S.order.id && !S.order.table_id && !S.order.tab_name);
+async function offlineSale(payments) {
+  const sale = { session_id: S.session.id, terminal_id: S.terminal.id, mode: S.terminal.mode, partner_id: S.order.partner_id, lines: payloadLines(), payments: payments.map(p => ({ method_id: p.method_id, amount: p.amount, reference: p.reference, phone: p.phone })) };
+  return OFF.queueSale(sale, { catalog: S.catalog, lineCalc });
 }
 
 async function payDialog() {
@@ -513,10 +539,18 @@ async function payDialog() {
           let res;
           if (S.order.id || S.order.table_id || S.order.tab_name) {
             if (S.dirty || !S.order.id) await persist(false);
-            res = await POST(`/pos/orders/${S.order.id}/pay`, { payments, partner_id: S.order.partner_id, smartel_session });
+            try { res = await POST(`/pos/orders/${S.order.id}/pay`, { payments, partner_id: S.order.partner_id, smartel_session, rev: S.order.rev });
+            } catch (e) { if (e.status === 409) { close(); await loadOrder(S.order.id); } throw e; }
             S.smartel = null;
+          } else if (sellingOffline()) {
+            res = await offlineSale(payments); toast('Saved offline – it will be sent to S-ERP when the connection is back', 'info', 5000);
           } else {
-            res = await POST('/pos/checkout', { session_id: S.session.id, mode: S.terminal.mode, partner_id: S.order.partner_id, lines: payloadLines(), payments, smartel_session });
+            try { res = await POST('/pos/checkout', { session_id: S.session.id, mode: S.terminal.mode, partner_id: S.order.partner_id, lines: payloadLines(), payments, smartel_session });
+            } catch (e) {
+              // the connection dropped at this moment: keep the sale on this device instead of losing it
+              if (!OFF.isNetwork(e) || pays.some(p => !OFF.worksOffline(p.m) || isSmartelMethod(p.m) || isMyWalletMethod(p.m))) throw e;
+              OFF.setOnline(false); res = await offlineSale(payments); toast('No connection – the sale was saved on this device and will be sent later', 'info', 6000);
+            }
           S.smartel = null;
           }
           close();
@@ -563,6 +597,7 @@ export function receiptHtml(o, company = state.company) {
   ${receiptLogoHtml(company)}
   <div class="c big">${esc(company.name || '')}</div>
   <div class="c">${esc(company.address || '')}${company.phone ? '<br>Tel ' + esc(company.phone) : ''}${company.tax_number ? '<br>VAT No: ' + esc(company.tax_number) : ''}</div>
+  ${o.offline ? '<hr><div class="c b">OFFLINE SALE – NOT YET SENT TO S-ERP<br><span style="font-weight:normal;font-size:10.5px">The tax receipt can be reprinted once it is sent</span></div>' : ''}
   <hr><div>${o.refund_of ? '<b>REFUND</b> ' : ''}${esc(o.number || 'Order #' + o.id)}<br>${dt(o.paid_at || o.created_at)}<br>Served by: ${esc(o.user_name || state.user.name)}${o.table_name ? '<br>Table: ' + esc(o.table_name) : ''}${o.tab_name ? '<br>Tab: ' + esc(o.tab_name) : ''}${o.partner_name ? '<br>Customer: ' + esc(o.partner_name) : ''}</div><hr>
   <table>${o.lines.map(l => `<tr><td colspan="2">${esc(l.name)}</td></tr><tr><td>&nbsp;${fq(l.qty)} x ${m(l.unit_price)}${Number(l.discount_pct) ? ` -${l.discount_pct}%${l.rule_name ? ' ' + esc(l.rule_name) : ''}` : ''}</td><td class="r">${m(l.line_total)}</td></tr>`).join('')}</table>
   <hr><table><tr><td>Excl. VAT</td><td class="r">${m(o.subtotal)}</td></tr><tr><td>VAT</td><td class="r">${m(o.tax_total)}</td></tr>
@@ -630,6 +665,7 @@ function openSessionDialog() {
     actions: [{ label: 'Cancel' }, { label: 'Open session', cls: 'btn-primary', onClick: async (c, r) => {
       S.session = await POST('/pos/sessions/open', { terminal_id: S.terminal.id, opening_cash: Number(r.querySelector('#oc').value) });
       S.session = await GET('/pos/sessions/' + S.session.id);
+      OFF.saveTill(S.terminal.id, { terms: [S.terminal], catalog: S.catalog, session: S.session }).catch(() => {});
       c(); toast('Session opened'); render();
     } }] });
 }
@@ -650,7 +686,7 @@ async function closeSessionDialog() {
       const res = await POST(`/pos/sessions/${s.id}/close`, { counted_cash: Number(r.querySelector('#cc').value), notes: r.querySelector('#cn').value });
       c(); toast(`Session closed${res.email === 'sent' ? ' · report emailed' : ''}`);
       printHtml(zReport({ ...s, counted_cash: res.counted_cash, difference: res.difference }));
-      S.session = null; render(); openSessionDialog();
+      S.session = null; OFF.saveTill(S.terminal.id, { terms: [S.terminal], catalog: S.catalog, session: null }).catch(() => {}); render(); openSessionDialog();
     } }] });
 }
 
@@ -841,4 +877,124 @@ function weighDialog(p) {
       if (!(kg > 0)) throw new Error('Enter or read a weight first');
       c(); addProduct(p, { qty: kg });
     } }] });
+}
+
+// ---------------------------------------------------------------- guests ordering from their tables (1.29.1)
+// Guests on the Wi-Fi send orders, call the waiter or ask for the bill from their phones. Every restaurant till polls for
+// these alerts, beeps for new ones, and shows them on the floor plan; the waiter accepts (→ kitchen / bar) or declines.
+let gTimer = null, gSeen = null;
+const guestCount = () => ((S && S.guestAlerts) || []).length;
+function startGuestAlerts() {
+  clearInterval(gTimer); gSeen = null;
+  if (!(S.catalog.guest && S.catalog.guest.enabled)) return;
+  const tick = async () => {
+    if (!location.hash.startsWith('#/pos/') || !S) { clearInterval(gTimer); return; }
+    let rows; try { rows = await GET('/pos/guest-requests'); } catch (_) { return; }
+    S.guestAlerts = rows;
+    const fresh = gSeen ? rows.filter(r => !gSeen.has(r.id)) : [];
+    gSeen = new Set(rows.map(r => r.id));
+    paintGuestBtn();
+    if (fresh.length) {
+      guestBeep();
+      const f = fresh[fresh.length - 1];
+      toast(`🔔 ${f.place}: ${guestKindText(f)}${fresh.length > 1 ? ` (+${fresh.length - 1} more)` : ''}`, 'info', 7000);
+      if (S.view === 'floor' && !$('.modal-backdrop')) renderFloor();
+      if ($('#gList')) drawGuestList();
+    }
+  };
+  tick(); gTimer = setInterval(tick, 8000);
+}
+function paintGuestBtn() {
+  const b = $('#gBtn'); if (!b) return;
+  const rows = S.guestAlerts || [], urgent = rows.filter(r => r.status === 'new').length;
+  $('#gCnt').textContent = rows.length ? String(rows.length) : '';
+  b.classList.toggle('btn-primary', urgent > 0); b.classList.toggle('pulse', urgent > 0);
+}
+function guestKindText(r) {
+  if (r.kind === 'order') return (r.room_id ? 'room service: ' : '') + (r.status === 'info' ? 'order sent to the kitchen (auto)' : `new order – ${r.items.reduce((a, i) => a + i.qty, 0)} items`);
+  if (r.kind === 'service') return r.topic_name || 'request';
+  if (r.kind === 'call') return 'calls the waiter';
+  if (r.kind === 'bill') return 'asks for the bill';
+  if (r.kind === 'pay') return r.status === 'info' ? 'paid from the phone' : 'phone payment needs you';
+  return r.kind;
+}
+function guestBeep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.22].forEach(t => { const o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.frequency.value = 988; g.gain.value = 0.12; o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.15); });
+    setTimeout(() => ctx.close(), 800);
+  } catch (_) { /* no sound */ }
+}
+
+let gFilter = null;
+function guestAlertsDialog(tableId = null) {
+  gFilter = tableId;
+  const t = tableId ? (S.guestAlerts || []).find(r => r.table_id === tableId) : null;
+  modal({ title: tableId ? `🔔 ${t ? t.place : ''}` : '🔔 Guests at the tables', size: 'lg', body: '<div id="gList"></div>',
+    onOpen: (r, close) => { r._close = close; drawGuestList(); },
+    actions: [{ label: 'Guest forgot password…', onClick: guestPasswordReset }, ...(tableId ? [{ label: 'Open table', onClick: async c => { c(); await openTableById(tableId); } }] : []), { label: 'Close', cls: 'btn-primary' }] });
+}
+async function openTableById(tableId) {
+  const floors = await GET('/pos/floors');
+  const t = floors.flatMap(f => f.tables).find(x => x.id === tableId);
+  if (!t) return;
+  if (t.order_id) return loadOrder(t.order_id);
+  const g = await promptBox(`Table ${t.name} — number of guests`, { label: 'Guests', value: String(Math.min(2, t.seats)), type: 'number' });
+  if (g === null) return;
+  S.order = emptyOrder({ table_id: t.id, table_name: t.name, guests: Number(g) || 0 }); S.view = 'order'; render();
+}
+async function drawGuestList() {
+  const box = $('#gList'); if (!box) return;
+  let rows = S.guestAlerts || [];
+  if (gFilter) rows = rows.filter(r => r.table_id === gFilter);
+  const ico = { order: '🍽️', call: '🙋', bill: '🧾', pay: '📲', service: '🛎️' };
+  box.innerHTML = rows.length ? rows.map(r => `<div class="card" style="margin-bottom:10px;padding:12px;${r.status === 'new' ? 'border-left:4px solid #d97706' : ''}" data-g="${r.id}">
+      <div class="row" style="align-items:flex-start"><div style="flex:1"><b>${ico[r.kind] || ''} ${esc(r.place)}</b> <span class="muted">· ${esc(r.floor)} · ${timeAgo(r.created_at)}</span><br>
+        <small class="muted">${esc(r.guest_name || 'Guest')}${r.guest_cell ? ' · ' + esc(r.guest_cell) : ''}${r.waiter ? ' · served by ' + esc(r.waiter) : ''}</small></div>
+        <span class="badge ${r.status === 'new' ? 'badge-overdue' : 'badge-posted'}">${esc(guestKindText(r))}</span></div>
+      ${r.kind === 'order' ? `<table class="grid" style="margin-top:6px">${r.items.map(i => `<tr><td style="width:40px"><b>${fq(i.qty)}×</b></td><td>${esc(i.name)}${i.note ? `<div class="muted">⚑ ${esc(i.note)}</div>` : ''}</td><td class="r">${money(i.qty * i.price)}</td></tr>`).join('')}
+        <tr><td></td><td class="muted">Total (the till applies any specials)</td><td class="r"><b>${money(r.total)}</b></td></tr></table>` : ''}
+      ${r.note ? `<div style="margin-top:6px">💬 ${esc(r.note)}</div>` : ''}
+      <div class="row wrap" style="gap:6px;margin-top:8px">
+        ${r.kind === 'order' && r.status === 'new' && r.room_id ? `<button class="btn btn-primary" data-ga="send">Accept → kitchen, charge to room</button><button class="btn" data-ga="decline">Decline…</button>`
+          : r.kind === 'order' && r.status === 'new' ? `<button class="btn btn-primary" data-ga="send">Accept &amp; send to kitchen</button><button class="btn" data-ga="hold">Accept (add to bill, send later)</button><button class="btn" data-ga="decline">Decline…</button>`
+          : r.kind === 'pay' && r.status === 'new' ? `<button class="btn btn-primary" data-ga="open">Open the table</button><button class="btn" data-ga="done">Done</button>`
+          : r.kind === 'bill' ? `<button class="btn btn-primary" data-ga="open">Open the bill</button><button class="btn" data-ga="done">Done</button>`
+          : r.kind === 'call' || (r.kind === 'service' && r.status === 'new') ? `<button class="btn btn-primary" data-ga="done">On my way ✓</button>`
+          : `<button class="btn" data-ga="done">OK, seen</button>`}
+      </div></div>`).join('') : '<div class="empty">No guest requests right now 🎉</div>';
+  box.querySelectorAll('[data-ga]').forEach(b => b.onclick = async () => {
+    const id = Number(b.closest('[data-g]').dataset.g), row = rows.find(x => x.id === id), act = b.dataset.ga;
+    try {
+      if (act === 'send' || act === 'hold') {
+        if (!S.session) { toast('Open a till session first', 'err'); return; }
+        await POST(`/pos/guest-requests/${id}/accept`, { session_id: S.session.id, send: act === 'send' });
+        toast(act === 'send' ? `${row.place}: sent to the kitchen / bar${row.room_id ? ' and charged to the room' : ''}` : `${row.place}: added to the bill`);
+      } else if (act === 'decline') {
+        const why = await promptBox(`Decline the order from ${row.place} – the guest sees the reason`, { label: 'Reason', value: 'Sorry, this is not available right now' });
+        if (why === null) return;
+        await POST(`/pos/guest-requests/${id}/decline`, { reason: why });
+      } else if (act === 'done') {
+        await POST(`/pos/guest-requests/${id}/done`);
+      } else if (act === 'open') {
+        await POST(`/pos/guest-requests/${id}/done`).catch(() => {});
+        const bd = b.closest('.modal-backdrop'); if (bd) bd.querySelector('[data-x]').click();
+        if (row.table_id) await openTableById(row.table_id);
+        return;
+      }
+      S.guestAlerts = await GET('/pos/guest-requests'); gSeen = new Set(S.guestAlerts.map(r => r.id));
+      paintGuestBtn(); drawGuestList();
+      if (S.view === 'floor') renderFloor();
+      if (S.view === 'order' && S.order.id && row.order_id === S.order.id && !S.dirty) loadOrder(S.order.id);
+    } catch (e) { err(e); }
+  });
+}
+async function guestPasswordReset() {
+  const cell = await promptBox('Guest’s cell number', { label: 'Cell number', type: 'tel' });
+  if (!cell) return;
+  const g = await GET('/guest-admin/find?cell=' + encodeURIComponent(cell));
+  if (!g) return toast('No guest with that number – they can sign up as new', 'err');
+  if (!(await confirmBox(`Give ${g.name} a new password?`, { okLabel: 'New password' }))) return;
+  const x = await POST(`/guest-admin/guests/${g.id}/reset-password`);
+  modal({ title: `New password for ${g.name}`, body: `<p>Tell the guest this password – they sign in with their cell number and it:</p><div style="font-size:36px;font-weight:800;text-align:center;letter-spacing:.12em">${esc(x.password)}</div>`, actions: [{ label: 'OK', cls: 'btn-primary' }] });
 }

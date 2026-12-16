@@ -111,7 +111,8 @@ export async function products(view) {
     modal({ title: 'Categories', wide: true, body: '<div id="cc"></div>', onOpen: r => crudSection(r.querySelector('#cc'), { help: 'category', endpoint: '/categories', title: 'Category', newLabel: 'New category',
       columns: [{ key: 'name', label: 'Name' }, { key: 'station', label: 'Prints to' }, { key: 'color', label: 'Colour', html: 1, fmt: v => `<span style="display:inline-block;width:18px;height:18px;border-radius:4px;background:${esc(v)}"></span>` }],
       fields: [{ key: 'name', label: 'Name', required: true }, { key: 'station', label: 'Kitchen/bar station', type: 'select', options: [{ value: 'none', label: 'None (retail)' }, { value: 'kitchen', label: 'Kitchen' }, { value: 'bar', label: 'Bar' }] },
-        { key: 'color', label: 'Colour', type: 'color', default: '#4f46e5' }, { key: 'sort_order', label: 'Sort order', type: 'number' }] }) , onClose: () => products(view) });
+        { key: 'color', label: 'Colour', type: 'color', default: '#4f46e5' }, { key: 'sort_order', label: 'Sort order', type: 'number' },
+        { key: 'guest_menu', label: 'Show on the guests’ online menu (ordering from the table)', type: 'checkbox', default: 1 }] }) , onClose: () => products(view) });
   };
   $('#imp').onclick = () => importCsv(cats, taxes, load);
   load();

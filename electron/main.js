@@ -64,7 +64,7 @@ async function startServer() {
     start: async () => { const c = await embedded.start(); scheduleBackups(); return c; },
     backup: backupNow, running: () => !!(store.load().db || {}).embedded
   } : null;
-  const opts = { dbConfig, configStore: store, embeddedDb, pluginDirs: [bundledPlugins, userPlugins], publicDir: path.join(__dirname, '..', 'public') };
+  const opts = { dbConfig, configStore: store, embeddedDb, pluginDirs: [bundledPlugins, userPlugins], publicDir: path.join(__dirname, '..', 'public'), dataDir: userData };
   let result;
   try {
     result = await start({ ...opts, port: Number(cfg.port || 8069), host: cfg.lan_access === false && !cfg.office_server ? '127.0.0.1' : '0.0.0.0', mode: cfg.office_server ? 'office' : 'desktop', backups: !!(cfg.db && cfg.db.embedded) });

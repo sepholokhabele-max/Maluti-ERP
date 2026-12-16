@@ -17,11 +17,13 @@ export async function rooms(view) {
     rb.innerHTML = `<div class="cols cols-4" style="margin-bottom:14px"><div class="kpi"><div class="label">In house</div><div class="value">${st.inhouse} / ${st.rooms}</div></div>
       <div class="kpi"><div class="label">Arriving today</div><div class="value">${arr.length}</div></div><div class="kpi"><div class="label">Leaving today</div><div class="value">${dep.length}</div></div>
       <div class="kpi"><div class="label">Occupancy this month</div><div class="value">${st.occupancy}%</div><div class="hint">avg rate ${money(st.adr)} · RevPAR ${money(st.revpar)}</div></div></div>
-      <div class="room-board">${rs.map(x => `<div class="room-card ${x.occupied_by ? 'occ' : ''}" data-r="${x.id}"><div class="row"><b style="flex:1">${esc(x.name)}</b>${badge(HK[x.housekeeping][0], HK[x.housekeeping][1])}</div>
+      <div id="gReq"></div>
+      <div class="room-board">${rs.map(x => `<div class="room-card ${x.occupied_by ? 'occ' : ''} ${x.guest_alerts ? 'guest-alert' : ''}" data-r="${x.id}"><div class="row"><b style="flex:1">${esc(x.name)}${x.guest_alerts ? ` <span class="badge badge-overdue">🔔 ${x.guest_alerts}</span>` : ''}</b>${badge(HK[x.housekeeping][0], HK[x.housekeeping][1])}</div>
         <small class="muted">${esc(x.type_name)}</small><div style="margin-top:6px;min-height:34px">${x.occupied_by ? `<b>${esc(x.guest_name)}</b><br><small>leaves ${esc(d(x.leaves))}</small>` : x.arriving ? '<small>arrival today</small>' : '<small class="muted">free</small>'}</div>
         <div class="row" style="gap:4px;margin-top:6px">${x.housekeeping !== 'clean' ? `<button class="btn btn-sm" data-hk="${x.id}:clean">Clean</button>` : `<button class="btn btn-sm" data-hk="${x.id}:dirty">Dirty</button>`}${x.occupied_by ? `<a class="btn btn-sm btn-primary" href="#/booking/${x.occupied_by}">Bill</a>` : x.arriving ? `<a class="btn btn-sm btn-primary" href="#/booking/${x.arriving}">Arrive</a>` : ''}</div></div>`).join('') || '<div class="muted">Add room types and rooms under "Rooms & rates".</div>'}</div>
       <div class="cols cols-2" style="margin-top:14px"><div class="card"><h3>Arrivals</h3>${tableHtml([{ key: 'guest_name', label: 'Guest' }, { key: 'room_name', label: 'Room' }, { key: 'nights', label: 'Nights', right: 1 }, { key: 'guest_phone', label: 'Phone' }], arr, { rowAttr: b => `data-b="${b.id}"`, empty: 'Nobody arriving.' })}</div>
         <div class="card"><h3>Departures</h3>${tableHtml([{ key: 'guest_name', label: 'Guest' }, { key: 'room_name', label: 'Room' }, { key: 'check_out', label: 'Due out', fmt: d }], dep, { rowAttr: b => `data-b="${b.id}"`, empty: 'Nobody leaving.' })}</div></div>`;
+    deskRequests(view);
     $$('[data-hk]', rb).forEach(b => b.onclick = async e => { e.stopPropagation(); const [id, s] = b.dataset.hk.split(':'); await PUT(`/rooms/${id}/housekeeping`, { status: s }); rooms(view); });
     $$('[data-b]', rb).forEach(tr => tr.onclick = () => { location.hash = '#/booking/' + tr.dataset.b; });
     $$('.room-card:not(.occ)', rb).forEach(c => c.ondblclick = () => bookingDialog({ room_id: Number(c.dataset.r) }, id => { location.hash = '#/booking/' + id; }));
@@ -137,4 +139,32 @@ export async function booking(view, [idq]) {
     ${fo.extras.map(x => `<tr><td>${esc(x.description)}</td><td align="right">${money(x.amount)}</td></tr>`).join('')}${b.pos_charges.map(o => `<tr><td>Restaurant / bar ${esc(o.number)}</td><td align="right">${money(o.total)}</td></tr>`).join('')}
     <tr><td>Deposits and payments</td><td align="right">${money(Math.min(0, fo.account_balance - b.pos_charges.reduce((t, o) => t + Number(o.total), 0)))}</td></tr></table>
     <p style="text-align:right;font-size:16px">Balance: <b>${money(b.invoice_id ? (fo.invoice_open ?? 0) : fo.balance)}</b></p><p>Thank you for staying with us.</p></div>`);
+}
+
+// ---- 1.29.1: requests from guests in their rooms (room service, housekeeping, maintenance…) on the front desk
+let deskTimer = null, deskSeen = null;
+async function deskRequests(view) {
+  clearTimeout(deskTimer);
+  const box = $('#gReq'); if (!box) return;
+  let rows; try { rows = await GET('/rooms/guest-requests'); } catch (_) { return; }
+  const fresh = deskSeen ? rows.filter(r => !deskSeen.has(r.id)) : [];
+  deskSeen = new Set(rows.map(r => r.id));
+  if (fresh.length) { try { const ctx = new (window.AudioContext || window.webkitAudioContext)(), o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.frequency.value = 988; g.gain.value = 0.12; o.start(); setTimeout(() => { o.stop(); ctx.close(); }, 200); } catch (_) { /* no sound */ } }
+  const ico = { order: '🍽️', service: '🛎️', pay: '📲' };
+  box.innerHTML = rows.length ? `<div class="card" style="margin-bottom:14px;border-left:4px solid #d97706"><h3 style="margin-top:0">🔔 Guests in their rooms</h3>${rows.map(r => `<div class="row wrap" style="gap:8px;padding:8px 0;border-bottom:1px solid var(--line, #eee)" data-q="${r.id}">
+      <div style="flex:1;min-width:240px"><b>${ico[r.kind] || ''} ${esc(r.room_name)}</b> <small class="muted">· ${esc(r.guest_name || '')} · ${esc(dt(r.created_at))}</small><br>
+        ${r.kind === 'order' ? `Room service: ${r.items.map(i => `${qty(i.qty)}× ${esc(i.name)}${i.note ? ` (${esc(i.note)})` : ''}`).join(', ')} · <b>${money(r.total)}</b>${r.status === 'info' ? ' – <i>sent to the kitchen automatically</i>' : ''}` : esc(r.topic_name || r.kind)}
+        ${r.note ? `<div class="muted">💬 ${esc(r.note)}</div>` : ''}</div>
+      ${r.kind === 'order' && r.status === 'new' ? `<button class="btn btn-sm btn-primary" data-qa="accept">Accept → kitchen, charge to room</button><button class="btn btn-sm" data-qa="decline">Decline…</button>` : `<button class="btn btn-sm btn-primary" data-qa="done">${r.status === 'info' ? 'OK' : 'Done ✓'}</button>`}
+    </div>`).join('')}</div>` : '';
+  $$('[data-qa]', box).forEach(b => b.onclick = async () => {
+    const id = b.closest('[data-q]').dataset.q, a = b.dataset.qa;
+    try {
+      if (a === 'accept') { const x = await POST(`/rooms/guest-requests/${id}/accept`, {}); toast(x.charged_to_room ? 'Sent to the kitchen and charged to the room' : 'Sent to the kitchen'); }
+      else if (a === 'decline') { const why = await (await import('./core.js')).promptBox('Why? The guest sees this', { label: 'Reason', value: 'Sorry, not available right now' }); if (why === null) return; await POST(`/rooms/guest-requests/${id}/decline`, { reason: why }); }
+      else await POST(`/rooms/guest-requests/${id}/done`);
+      rooms(view);
+    } catch (e) { err(e); }
+  });
+  deskTimer = setTimeout(() => { if (location.hash.startsWith('#/rooms') && (query().tab || 'desk') === 'desk' && $('#gReq')) { const before = rows.length; GET('/rooms/guest-requests').then(n => { if (n.length !== before || n.some(x => !deskSeen.has(x.id))) rooms(view); else deskRequests(view); }).catch(() => {}); } }, 15000);
 }

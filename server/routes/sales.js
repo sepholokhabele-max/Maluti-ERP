@@ -7,16 +7,18 @@ const pricing = require('../services/pricing');
 
 const r = express.Router();
 
-function calc(lines) {
+// incl: the document's prices include VAT (the total is quantity × price; net and VAT are worked back from it)
+function calc(lines, incl = false) {
   return (lines || []).filter(l => Number(l.qty) > 0 && (l.product_id || l.description)).map(l => {
     const d = Math.max(0, Math.min(100, Number(l.discount_pct || 0)));
-    const a = lineAmounts({ qty: l.qty, unit_price: l.unit_price, discount_pct: d, tax_rate: l.tax_rate || 0, price_includes_tax: 0 });
+    const a = lineAmounts({ qty: l.qty, unit_price: l.unit_price, discount_pct: d, tax_rate: l.tax_rate || 0, price_includes_tax: incl ? 1 : 0 });
     return { ...l, discount_pct: d, net_amount: a.net, tax_amount: a.tax, line_total: a.total, discount_amount: round2(Number(l.qty) * Number(l.unit_price) * d / 100) };
   });
 }
 
-async function saveLines(c, id, lines) {
-  const ls = calc(lines);
+async function saveLines(c, id, lines, incl) {
+  if (incl === undefined) incl = !!Number((await c.one('SELECT prices_incl FROM sale_orders WHERE id = ?', [id]) || {}).prices_incl);
+  const ls = calc(lines, incl);
   if (!ls.length) throw bad('Add at least one line');
   await c.query('DELETE FROM sale_order_lines WHERE order_id = ?', [id]);
   for (const l of ls) {
@@ -65,8 +67,8 @@ r.post('/sales', requirePerm('sales'), ah(async (req, res) => {
   if (!b.partner_id) throw bad('Choose the customer');
   const id = await db.tx(async c => {
     const date = b.order_date || today();
-    const ins = await c.query(`INSERT INTO sale_orders (partner_id, order_date, valid_until, delivery_date, customer_ref, notes, terms, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [b.partner_id, date, b.valid_until || null, b.delivery_date || null, b.customer_ref || null, b.notes || null, b.terms || null, req.user.id]);
+    const ins = await c.query(`INSERT INTO sale_orders (partner_id, order_date, valid_until, delivery_date, customer_ref, notes, terms, user_id, prices_incl) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [b.partner_id, date, b.valid_until || null, b.delivery_date || null, b.customer_ref || null, b.notes || null, b.terms || null, req.user.id, b.prices_incl ? 1 : 0]);
     await c.query('UPDATE sale_orders SET quote_number = ? WHERE id = ?', [`Q/${date.slice(0, 4)}/${pad(ins.insertId, 5)}`, ins.insertId]);
     await saveLines(c, ins.insertId, b.lines);
     return ins.insertId;
@@ -79,8 +81,9 @@ r.put('/sales/:id', requirePerm('sales'), ah(async (req, res) => {
     const o = await c.one('SELECT * FROM sale_orders WHERE id = ? FOR UPDATE', [req.params.id]);
     if (!o) throw notFound();
     if (!['quote', 'sent', 'confirmed'].includes(o.status)) throw bad('This document can no longer be changed');
-    await c.query('UPDATE sale_orders SET partner_id = ?, order_date = ?, valid_until = ?, delivery_date = ?, customer_ref = ?, notes = ?, terms = ? WHERE id = ?',
-      [b.partner_id || o.partner_id, b.order_date || o.order_date, b.valid_until || null, b.delivery_date || null, b.customer_ref || null, b.notes || null, b.terms || null, o.id]);
+    await c.query('UPDATE sale_orders SET partner_id = ?, order_date = ?, valid_until = ?, delivery_date = ?, customer_ref = ?, notes = ?, terms = ?, prices_incl = ? WHERE id = ?',
+      [b.partner_id || o.partner_id, b.order_date || o.order_date, b.valid_until || null, b.delivery_date || null, b.customer_ref || null, b.notes || null, b.terms || null,
+        b.prices_incl === undefined ? o.prices_incl : (b.prices_incl ? 1 : 0), o.id]);
     await saveLines(c, o.id, b.lines);
   });
   res.json(await getOrder(req.params.id));
@@ -126,7 +129,8 @@ r.post('/sales/:id/invoice', requirePerm('invoicing'), ah(async (req, res) => {
       [o.partner_id, req.body.due_date || null, `${o.number}${o.customer_ref ? ' · your ref ' + o.customer_ref : ''}`.slice(0, 255), req.user.id, o.id, o.location_id || null]);
     let sub = 0, tax = 0, tot = 0;
     for (const l of lines) {
-      const unit = Number(l.unit_price) * (1 - Number(l.discount_pct) / 100);
+      let unit = Number(l.unit_price) * (1 - Number(l.discount_pct) / 100);
+      if (Number(o.prices_incl)) unit = unit / (1 + Number(l.tax_rate) / 100); // invoices keep prices without VAT; the amounts are copied as they are
       await c.query(`INSERT INTO invoice_lines (invoice_id, product_id, description, qty, unit_price, discount_pct, tax_rate, net_amount, tax_amount, line_total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [ins.insertId, l.product_id, Number(l.discount_pct) ? `${l.description} (less ${Number(l.discount_pct)}%)` : l.description, l.qty, Math.round(unit * 10000) / 10000,
           l.discount_pct, l.tax_rate, l.net_amount, l.tax_amount, l.line_total]);
@@ -196,3 +200,4 @@ r.get('/price-check', ah(async (req, res) => {
 }));
 
 module.exports = r;
+module.exports.saveLines = saveLines; // used by the materials calculator to make quotations

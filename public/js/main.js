@@ -45,6 +45,7 @@ import * as welcome from './welcome.js';
 import * as actui from './activationui.js';
 import * as smui from './smartelui.js';
 import * as taxui from './taxui.js';
+import * as thuso from './assistant.js';
 import { LANGS, lang, setLang } from './i18n.js';
 import { startTranslator } from './i18n_dom.js';
 import * as trui from './translateui.js';
@@ -54,6 +55,7 @@ const APPS = [
   { href: '#/pos', label: 'Point of Sale', ico: '🛒', color: '#ea580c', perm: 'pos', mod: 'pos' },
   { href: '#/kitchen', label: 'Kitchen / Bar Display', ico: '👨‍🍳', color: '#dc2626', perm: 'kitchen', mod: 'restaurant' },
   { href: '#/dashboard', label: 'Dashboard', ico: '📊', color: '#4f46e5', perm: 'dashboard' },
+  { href: '#/assistant', label: 'Thuso – assistant', ico: '✦', color: '#3f3d9e' },
   { href: '#/products', label: 'Products', ico: '📦', color: '#0891b2', perm: 'catalog' },
   { href: '#/inventory', label: 'Inventory', ico: '🏷️', color: '#0d9488', perm: 'inventory', mod: 'inventory' },
   { href: '#/crm', label: 'CRM', ico: '🤝', color: '#2563eb', perm: 'crm', mod: 'crm' },
@@ -69,6 +71,7 @@ const APPS = [
   { href: '#/bar', label: 'Bar stock', ico: '🍸', color: '#a16207', perm: 'inventory', mod: 'bar' },
   { href: '#/vas', label: 'VAS (Airtime / Power)', ico: '⚡', color: '#f59e0b', perm: 'vas', mod: 'vas' },
   { href: '#/quotes', label: 'Quotations & orders', ico: '📝', color: '#2563eb', perm: 'sales', mod: 'sales' },
+  { href: '#/calculator', label: 'Materials calculator', ico: '🧮', color: '#0d9488', perm: 'sales', mod: 'sales' },
   { href: '#/promotions', label: 'Promotions', ico: '🏷️', color: '#d97706', perm: 'catalog', mod: 'promotions' },
   { href: '#/bank', label: 'Bank & M-Pesa recon', ico: '🏦', color: '#0e7490', perm: 'accounting', mod: 'bank' },
   { href: '#/claims', label: 'Expense claims', ico: '🧾', color: '#be123c', perm: 'dashboard', mod: 'expenses' },
@@ -143,6 +146,7 @@ function shell(html) {
   ${actui.banner(state.activation, can('settings'))}
   <div id="view">${html || ''}</div>`;
   $('#logout').onclick = logout;
+  thuso.mountWidget();
   $('#lang').onchange = e => { setLang(e.target.value); route(); };
   return $('#view');
 }
@@ -152,8 +156,11 @@ async function logout() {
   setToken(null); state.user = null; location.hash = '#/login';
 }
 
+const visibleApps = () => APPS.filter(a => (a.orGov && state.myGov) || (!a.mypos || state.myPos) && (!a.queries || state.myQueries) && (!a.actions || state.myActions) && (!a.evals || state.myEvals) && (!a.perm || can(a.perm)) && (!a.noperm || !can(a.noperm)) && (!a.mod || hasMod(a.mod)) && (!a.hrm || (state.hrm && state.hrm.enabled) || can('settings')) && (!a.butchery || (state.butchery && state.butchery.enabled) || can('settings')));
+thuso.setScreens(() => visibleApps().map(a => ({ href: a.href, label: typeof a.label === 'function' ? a.label() : a.label })));
+
 function home(view) {
-  const apps = APPS.filter(a => (a.orGov && state.myGov) || (!a.mypos || state.myPos) && (!a.queries || state.myQueries) && (!a.actions || state.myActions) && (!a.evals || state.myEvals) && (!a.perm || can(a.perm)) && (!a.noperm || !can(a.noperm)) && (!a.mod || hasMod(a.mod)) && (!a.hrm || (state.hrm && state.hrm.enabled) || can('settings')) && (!a.butchery || (state.butchery && state.butchery.enabled) || can('settings')));
+  const apps = visibleApps();
   view.innerHTML = `<div class="home"><h1>Welcome, ${esc(state.user.name.split(' ')[0])}</h1>
     <div class="sub">${esc(state.company.name || '')} · ${new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</div>
     <div id="guideBanner"></div>
@@ -317,6 +324,7 @@ const ROUTES = {
   '#/activation': actui.activationPage,
   '#/smartel': smui.smartelPage,
   '#/mywallet': async v => (await import('./mywalletui.js')).myWalletPage(v),
+  '#/calculator': async (v, a) => (await import('./calcui.js')).calculator(v, a),
   '#/tax': taxui.taxPage,
   '#/lekuka': async v => (await import('./lekukaui.js')).lekukaPage(v),
   '#/translations': trui.translationsPage,
@@ -339,7 +347,8 @@ const ROUTES = {
   '#/lead': grow.leadForm,
   '#/contracts': grow.contracts,
   '#/contract': grow.contractForm,
-  '#/bar': barm.bar
+  '#/bar': barm.bar,
+  '#/assistant': thuso.assistantPage
 };
 
 let routeSeq = 0;
@@ -348,7 +357,15 @@ export async function route() {
   document.onkeydown = null;
   try {
     state.status = await fetch('/api/status').then(r => r.json());
-  } catch (e) { $('#app').innerHTML = `<div class="auth"><div class="auth-card"><h1>Server not reachable</h1><p class="muted">${esc(e.message)}</p><button class="btn btn-primary" onclick="location.reload()">Retry</button></div></div>`; return; }
+  } catch (e) {
+    // no connection: a till that was used on this device keeps selling offline
+    const OFF = await import('./offline.js'); const t = await OFF.lastTill().catch(() => null);
+    if (t && t.till && state.token) {
+      state.user = state.user || t.me.user; state.company = t.me.company || {}; state.logo = t.me.logo || null;
+      const want = (location.hash.match(/^#\/pos\/(\d+)/) || [])[1];
+      return pos.start(want && (await OFF.loadTill(want)) ? want : t.me.last_terminal);
+    }
+    $('#app').innerHTML = `<div class="auth"><div class="auth-card"><h1>Server not reachable</h1><p class="muted">${esc(e.message)}</p><button class="btn btn-primary" onclick="location.reload()">Retry</button></div></div>`; return; }
   if (!state.status.connected || !state.status.initialised) return welcome.firstRun();
   state.company = await GET('/company').catch(() => ({}));
   await ensureLogo();

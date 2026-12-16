@@ -57,6 +57,12 @@ jobs:
           DB_HOST: 127.0.0.1
           DB_USER: root
           DB_PASSWORD: root
+      - name: Assistant, WhatsApp, offline sales and Cloudflare Tunnel test
+        run: node server/test/assistant.js
+        env:
+          DB_HOST: 127.0.0.1
+          DB_USER: root
+          DB_PASSWORD: root
 
   build:
     needs: [check, test]

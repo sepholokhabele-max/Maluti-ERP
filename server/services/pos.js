@@ -87,15 +87,42 @@ function pourBottles(l) {
 }
 
 async function insertLines(conn, orderId, lines) {
+  const ids = [];
   for (const l of lines) {
-    await conn.query(
+    const r = await conn.query(
       `INSERT INTO order_lines (order_id, product_id, name, qty, unit_price, discount_pct, tax_rate, price_includes_tax,
         net_amount, tax_amount, line_total, unit_cost, note, station, kitchen_status, vas_transaction_id, rule_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [orderId, l.product_id, l.name, l.qty, l.unit_price, l.discount_pct || 0, l.tax_rate, l.price_includes_tax,
         l.net_amount, l.tax_amount, l.line_total, l.unit_cost, l.note, l.station || 'none', l.kitchen_status || 'pending',
         l.vas_transaction_id || null, l.rule_id || null]);
+    ids.push(r.insertId);
   }
+  return ids;
+}
+
+/** Recalculate an open order's totals from its lines (after lines were added outside saveOrder) and bump its revision */
+async function recalcOrder(conn, orderId) {
+  const rows = await conn.query('SELECT l.*, p.type FROM order_lines l LEFT JOIN products p ON p.id = l.product_id WHERE l.order_id = ?', [orderId]);
+  for (const l of rows) l.discount_amount = round2(Number(l.qty) * Number(l.unit_price) * Number(l.discount_pct || 0) / 100);
+  const t = totals(rows);
+  await conn.query('UPDATE orders SET subtotal = ?, tax_total = ?, total = ?, discount_total = ?, cost_total = ?, rev = rev + 1 WHERE id = ?',
+    [t.subtotal, t.tax_total, t.total, t.discount_total, t.cost_total, orderId]);
+  return t;
+}
+
+/**
+ * Add priced lines (from buildLines) to an open order without touching its other lines – used for guest orders from the table.
+ * send: lines for the kitchen / bar go straight to their display.
+ */
+async function appendLines(conn, orderId, lines, { send = false } = {}) {
+  const o = await conn.one('SELECT id, status FROM orders WHERE id = ? FOR UPDATE', [orderId]);
+  if (!o) throw notFound('Order');
+  if (o.status !== 'open') throw bad('Order is already closed');
+  const ids = await insertLines(conn, orderId, lines.map(l => ({ ...l, id: null, kitchen_status: 'pending' })));
+  if (send && ids.length) await conn.query(`UPDATE order_lines SET kitchen_status = 'sent', sent_at = NOW() WHERE id IN (?) AND station <> 'none'`, [ids]);
+  await recalcOrder(conn, orderId);
+  return ids;
 }
 
 async function getOrder(conn, id) {
@@ -142,6 +169,9 @@ async function saveOrder(conn, user, body, orderId = null) {
     const o = await conn.one('SELECT * FROM orders WHERE id = ? FOR UPDATE', [orderId]);
     if (!o) throw notFound('Order');
     if (o.status !== 'open') throw bad('Order is already closed');
+    // the till sends the revision it loaded: if a guest (or another till) changed the order since, do not overwrite it
+    if (body.rev !== undefined && body.rev !== null && Number(body.rev) !== Number(o.rev))
+      throw new HttpError(409, 'This order was changed on another device or by the guest at the table. It has been reloaded – check it and save again.');
     const existing = await conn.query('SELECT * FROM order_lines WHERE order_id = ?', [orderId]);
     const keep = new Map(existing.map(l => [l.id, l]));
     // removed or reduced lines that were already sent to kitchen need void permission
@@ -160,7 +190,7 @@ async function saveOrder(conn, user, body, orderId = null) {
     const t = totals(lines);
     await conn.query(
       `UPDATE orders SET table_id = ?, tab_name = ?, partner_id = ?, guests = ?, notes = ?, subtotal = ?, tax_total = ?, total = ?,
-        discount_total = ?, cost_total = ? WHERE id = ?`,
+        discount_total = ?, cost_total = ?, rev = rev + 1 WHERE id = ?`,
       [body.table_id ?? o.table_id, body.tab_name ?? o.tab_name, body.partner_id ?? o.partner_id, body.guests ?? o.guests,
         body.notes ?? o.notes, t.subtotal, t.tax_total, t.total, t.discount_total, t.cost_total, orderId]);
     return orderId;
@@ -393,4 +423,4 @@ async function closeSession(conn, user, sessionId, { counted_cash, notes }) {
   return { ...s, status: 'closed', counted_cash: counted, difference: diff };
 }
 
-module.exports = { buildLines, totals, insertLines, getOrder, saveOrder, sendToKitchen, payOrder, refundOrder, sessionSummary, closeSession, requireOpenSession };
+module.exports = { buildLines, totals, insertLines, recalcOrder, appendLines, getOrder, saveOrder, sendToKitchen, payOrder, refundOrder, sessionSummary, closeSession, requireOpenSession };

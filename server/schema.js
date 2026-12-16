@@ -3389,5 +3389,248 @@ module.exports = [
         INDEX (payment_id), INDEX (refund_order_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
     ]
+  },
+  {
+    // 1.29.1: guest Wi-Fi and ordering from the table – patrons sign in on the shop Wi-Fi, give their table number,
+    // order from the online menu (the waiter is alerted and accepts), and pay their bill from their phone.
+    // Hotel / lodge guests do the same from their room: room service charged to the room, housekeeping and other requests.
+    id: 34,
+    name: 'guest_table_ordering',
+    sql: [
+      `CREATE TABLE IF NOT EXISTS guests (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(80) NOT NULL,
+        cell VARCHAR(20) NOT NULL,
+        email VARCHAR(160) NULL,
+        password_hash VARCHAR(100) NOT NULL,
+        partner_id INT NULL,
+        marketing_ok TINYINT(1) NOT NULL DEFAULT 0,
+        visits INT NOT NULL DEFAULT 0,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_seen DATETIME NULL,
+        UNIQUE KEY uq_guest_cell (cell)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS guest_sessions (
+        token CHAR(64) PRIMARY KEY,
+        guest_id INT NOT NULL,
+        table_id INT NULL,
+        order_id BIGINT NULL,
+        via_qr TINYINT(1) NOT NULL DEFAULT 0,
+        room_id INT NULL,
+        booking_id INT NULL,
+        joined_at DATETIME NULL,
+        mac VARCHAR(20) NULL,
+        ip VARCHAR(64) NULL,
+        user_agent VARCHAR(160) NULL,
+        wifi_at DATETIME NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_seen DATETIME NULL,
+        expires_at DATETIME NOT NULL,
+        INDEX (guest_id), INDEX (table_id), INDEX (room_id), INDEX (expires_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS guest_requests (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        kind ENUM('order','call','bill','pay','service') NOT NULL,
+        status ENUM('new','info','waiting','accepted','declined','done') NOT NULL DEFAULT 'new',
+        table_id INT NULL,
+        room_id INT NULL,
+        booking_id INT NULL,
+        topic VARCHAR(30) NULL,
+        order_id BIGINT NULL,
+        guest_id INT NULL,
+        items JSON NULL,
+        total DECIMAL(14,2) NULL,
+        note VARCHAR(250) NULL,
+        reason VARCHAR(160) NULL,
+        mywallet_payment_id BIGINT NULL,
+        handled_by INT NULL,
+        handled_at DATETIME NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX (status, created_at), INDEX (table_id), INDEX (room_id), INDEX (order_id), INDEX (guest_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `ALTER TABLE restaurant_tables ADD COLUMN guest_token CHAR(20) NULL, ADD UNIQUE KEY uq_table_guest_token (guest_token)`,
+      // hotel / lodge rooms: the QR in each room links the guest's phone to their stay (room service, housekeeping, the bill)
+      `ALTER TABLE rooms ADD COLUMN guest_token CHAR(20) NULL, ADD UNIQUE KEY uq_room_guest_token (guest_token)`,
+      `ALTER TABLE categories ADD COLUMN guest_menu TINYINT(1) NOT NULL DEFAULT 1`,
+      // every change to an open order bumps rev, so a till holding an old copy cannot overwrite what a guest added
+      `ALTER TABLE orders ADD COLUMN rev INT NOT NULL DEFAULT 0`
+    ]
+  },
+  {
+    // 1.30: reverse materials calculator – the customer's requirement (a 12 m wall, 80 guests, 30 shirts…) becomes the
+    // materials, labour and extras needed, priced, and a quotation. Ready-made calculators per industry, all editable.
+    id: 35,
+    name: 'materials_calculator',
+    sql: [
+      `CREATE TABLE IF NOT EXISTS calc_templates (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        industry VARCHAR(30) NOT NULL DEFAULT 'other',
+        name VARCHAR(120) NOT NULL,
+        description VARCHAR(300) NULL,
+        inputs JSON NOT NULL,
+        pricing ENUM('price','cost_plus') NOT NULL DEFAULT 'price',
+        markup_pct DECIMAL(7,2) NOT NULL DEFAULT 0,
+        bom_id INT NULL,
+        builtin_key VARCHAR(40) NULL,
+        notes TEXT NULL,
+        sort_order INT NOT NULL DEFAULT 0,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NULL,
+        UNIQUE KEY uq_calc_builtin (builtin_key), INDEX (industry)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS calc_lines (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        template_id INT NOT NULL,
+        sort_order INT NOT NULL DEFAULT 0,
+        kind ENUM('material','labour','other') NOT NULL DEFAULT 'material',
+        label VARCHAR(120) NOT NULL,
+        product_id INT NULL,
+        formula VARCHAR(500) NOT NULL,
+        unit VARCHAR(20) NULL,
+        waste_pct DECIMAL(6,2) NOT NULL DEFAULT 0,
+        pack_size DECIMAL(14,4) NOT NULL DEFAULT 1,
+        round_to DECIMAL(10,4) NOT NULL DEFAULT 1,
+        unit_price DECIMAL(14,4) NULL,
+        price_formula VARCHAR(300) NULL,
+        match_words VARCHAR(160) NULL,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        INDEX (template_id),
+        FOREIGN KEY (template_id) REFERENCES calc_templates(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      // a quotation remembers what was calculated, so it can be opened again in the calculator
+      `ALTER TABLE sale_orders ADD COLUMN calc_template_id INT NULL, ADD COLUMN calc_inputs JSON NULL`,
+      // prices without VAT to 6 decimals, so 2 827 bricks at M 2.42 incl. VAT come to exactly 2 827 × 2.42 on the quotation
+      `ALTER TABLE sale_order_lines MODIFY unit_price DECIMAL(16,6) NOT NULL`
+    ]
+  },
+  {
+    // 1.31: a line can offer a menu of the business's own products (every brick, every 20 L paint…) instead of one fixed
+    // product; the ready-made lines get the menu from the words they were linked by
+    id: 36,
+    name: 'calculator_product_menus',
+    sql: [
+      `ALTER TABLE calc_lines ADD COLUMN choose_from VARCHAR(160) NULL`,
+      `UPDATE calc_lines SET choose_from = match_words WHERE kind = 'material' AND match_words IS NOT NULL AND match_words <> ''`,
+      // a quotation can keep its prices with VAT (like the till): 2 × M 650 is M 1 300.00, not M 1 299.99
+      `ALTER TABLE sale_orders ADD COLUMN prices_incl TINYINT(1) NOT NULL DEFAULT 0`
+    ]
+  },
+  {
+    // 1.32: Thuso, the built-in assistant – conversations, actions waiting for confirmation, scheduled jobs,
+    // a daily log of what it noticed in the figures, and WhatsApp numbers linked to users
+    id: 37,
+    name: 'assistant_whatsapp',
+    sql: [
+      `CREATE TABLE IF NOT EXISTS ai_conversations (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        title VARCHAR(120) NULL,
+        channel VARCHAR(20) NOT NULL DEFAULT 'web',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX (user_id, updated_at),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS ai_messages (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        conversation_id INT NOT NULL,
+        role ENUM('user','assistant') NOT NULL,
+        text MEDIUMTEXT NULL,
+        cards JSON NULL,
+        mode VARCHAR(10) NULL,
+        tokens_in INT NOT NULL DEFAULT 0,
+        tokens_out INT NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX (conversation_id), INDEX (created_at),
+        FOREIGN KEY (conversation_id) REFERENCES ai_conversations(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS ai_actions (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        conversation_id INT NULL,
+        user_id INT NOT NULL,
+        action VARCHAR(40) NOT NULL,
+        params JSON NULL,
+        summary VARCHAR(500) NULL,
+        preview JSON NULL,
+        status ENUM('proposed','running','done','failed','cancelled') NOT NULL DEFAULT 'proposed',
+        result JSON NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        decided_at DATETIME NULL,
+        INDEX (user_id, status), INDEX (conversation_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS ai_automations (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        job VARCHAR(40) NOT NULL,
+        title VARCHAR(120) NULL,
+        enabled TINYINT(1) NOT NULL DEFAULT 1,
+        every ENUM('day','week','month') NOT NULL DEFAULT 'day',
+        at_time CHAR(5) NOT NULL DEFAULT '07:30',
+        weekday TINYINT NULL,
+        monthday TINYINT NULL,
+        params JSON NULL,
+        notify_whatsapp TINYINT(1) NOT NULL DEFAULT 0,
+        user_id INT NOT NULL,
+        next_run_at DATETIME NULL,
+        last_run_at DATETIME NULL,
+        last_status VARCHAR(10) NULL,
+        last_result VARCHAR(500) NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX (enabled, next_run_at),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS ai_insight_log (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        day DATE NOT NULL,
+        ikey VARCHAR(60) NOT NULL,
+        severity VARCHAR(10) NOT NULL,
+        title VARCHAR(255) NOT NULL,
+        detail TEXT NULL,
+        data JSON NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_day_key (day, ikey)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS ai_user_state (
+        user_id INT PRIMARY KEY,
+        seen_at DATETIME NULL
+      ) ENGINE=InnoDB`,
+      `CREATE TABLE IF NOT EXISTS ai_wa_links (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        phone VARCHAR(20) NOT NULL,
+        status ENUM('pending','active','unlinked') NOT NULL DEFAULT 'pending',
+        code CHAR(6) NULL,
+        code_expires DATETIME NULL,
+        conversation_id INT NULL,
+        lang VARCHAR(5) NULL,
+        linked_at DATETIME NULL,
+        last_inbound_at DATETIME NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX (phone, status), INDEX (user_id, status),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      `CREATE TABLE IF NOT EXISTS ai_wa_log (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        direction ENUM('in','out') NOT NULL,
+        phone VARCHAR(20) NOT NULL,
+        user_id INT NULL,
+        body TEXT NULL,
+        status VARCHAR(10) NOT NULL DEFAULT 'ok',
+        error VARCHAR(300) NULL,
+        wa_id VARCHAR(120) NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_wa_id (wa_id), INDEX (phone, created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+    ]
+  },
+  {
+    // 1.32: sales made while a till was offline are synced later: their own reference stops double booking,
+    // and they keep the time they were really made
+    id: 38,
+    name: 'offline_sales',
+    sql: [
+      `ALTER TABLE orders ADD COLUMN client_ref VARCHAR(40) NULL, ADD COLUMN offline_at DATETIME NULL, ADD UNIQUE KEY uq_orders_client_ref (client_ref)`
+    ]
   }
 ];

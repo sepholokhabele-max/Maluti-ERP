@@ -6,3 +6,7 @@ vendor/
 .env
 mobile/android/
 mobile/node_modules/
+
+# hosted server: database backups and settings
+backups/
+.env

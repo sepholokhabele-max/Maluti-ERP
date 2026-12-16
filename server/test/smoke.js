@@ -1787,7 +1787,7 @@ const ok = (m) => console.log('  ✓', m);
     await api('POST', `/assets/counts/${cnt}/close`); assert.strictEqual((await api('GET', '/assets/' + lap)).condition_now, 'fair');
     const mv0 = await api('GET', '/assets/movement?from=2026-01-01&to=2026-10-31');
     const d = await api('POST', `/assets/${lap}/dispose`, { date: new Date().toISOString().slice(0, 10), proceeds: 12000, method_id: M('Cash').id, note: 'Sold to staff member' });
-    assert.strictEqual(d.book_value, 13000); assert.strictEqual(d.gain, -1000);
+    assert(d.book_value <= 13000 && d.book_value % 500 === 0, 'book value ' + d.book_value); assert.strictEqual(d.gain, Math.round((12000 - d.book_value) * 100) / 100); // one more month of depreciation after October, depending on today's date
     await api('POST', `/assets/${lap}/dispose`, { note: 'again' }, true);
     const mv = await api('GET', '/assets/movement?from=2026-01-01&to=' + new Date().toISOString().slice(0, 10));
     const comp = mv.rows.find(r => r.category.startsWith('Computer')); assert.strictEqual(comp.additions, 18000); assert.strictEqual(comp.disposals_cost, 18000); assert.strictEqual(comp.cost_close, 0); assert.strictEqual(comp.dep_close, 0);
@@ -1796,7 +1796,7 @@ const ok = (m) => console.log('  ✓', m);
     const lb = await api('GET', `/assets/labels?ids=${veh},${pl}`); assert(lb[0].qr_svg.includes('<svg'));
     const tba = await api('GET', '/reports/tb?from=2000-01-01&to=2999-12-31'); assert.strictEqual(tba.debit, tba.credit);
     const bal = code => { const r = tba.rows.find(y => y.code === code); return r ? round(Number(r.debit) - Number(r.credit)) : 0; };
-    assert.strictEqual(bal('1640'), 0); assert.strictEqual(bal('1645'), 0); assert.strictEqual(bal('6960'), 1000); assert.strictEqual(bal('1610'), 300000);
+    assert.strictEqual(bal('1640'), 0); assert.strictEqual(bal('1645'), 0); assert.strictEqual(bal('6960'), round(-d.gain)); assert.strictEqual(bal('1610'), 300000);
     ok('asset register: acquisition (paid with VAT, on account, opening balance), straight-line / reducing-balance depreciation with catch-up, transfer, physical count, disposal with loss, IAS 16 roll-forward, QR labels, books balance');
 
     // ---------- fleet management: schedule, services, drivers, pool requests, fines & claims, cost per km
@@ -2293,6 +2293,264 @@ const ok = (m) => console.log('  ✓', m);
     await api('PUT', '/mywallet/settings', { enabled: false }); mock.close();
     assert(!(await api('GET', '/pos/catalog')).methods.some(m => /^mywallet:/.test(m.plugin_id || '')));
     ok('My Wallet payments (live): activation by agent number + password at My Wallet returns the shop key (kept secret), every call signed and idempotent, sale after the customer pays, partial refund, cancel, wrong key refused');
+  }
+  { // ---------- 1.29.1 guest Wi-Fi and ordering from the table: sign up, table number, menu, order → waiter alert → kitchen, bill, pay by My Wallet from the phone
+    let gtok = null;
+    const g = async (method, url, body, fail) => {
+      const r = await fetch(base + '/api/guest' + url, { method, headers: { 'Content-Type': 'application/json', ...(gtok ? { 'X-Guest-Token': gtok } : {}) }, body: body ? JSON.stringify(body) : undefined });
+      const d = await r.json();
+      if (fail) { assert(!r.ok, `guest ${method} ${url} should fail`); return d; }
+      if (!r.ok) throw new Error(`guest ${method} ${url} -> ${r.status} ${JSON.stringify(d)}`); return d;
+    };
+    assert.strictEqual((await g('GET', '/info')).enabled, false);
+    await g('POST', '/register', { name: 'Palesa', cell: '58771234', password: 'pa55' }, true);              // switched off
+    const gs = await api('PUT', '/guest-admin/settings', { enabled: true, wifi: { mode: 'mikrotik', login_by: 'trial', ssid: 'Cafe Guest' } });
+    assert(gs.enabled && gs.wifi.mode === 'mikrotik');
+    await api('PUT', '/mywallet/settings', { enabled: true, mode: 'demo' });
+    // tables: one QR code per table, and the router's login page
+    const cards = await api('GET', '/guest-admin/tables'); assert(cards.tables.length >= 4 && cards.tables.every(t => /\/t\/[\w-]{20}$/.test(t.url) && t.qr_svg));
+    const rf = await api('GET', '/guest-admin/router'); assert(/\$\(link-login-only-esc\)/.test(rf.login_html) && /walled-garden/.test(rf.commands) && /trial/.test(rf.commands));
+    // sign up (bad cell, short password, then ok; the same number twice is refused)
+    await g('POST', '/register', { name: 'Palesa', cell: '12345', password: 'pa55' }, true);
+    await g('POST', '/register', { name: 'Palesa', cell: '58771234', password: 'pa' }, true);
+    const reg = await g('POST', '/register', { name: 'Palesa Mokoena', cell: '+266 5877 1234', password: 'pa55', marketing_ok: true });
+    assert(reg.token && reg.guest.cell === '58771234');
+    await g('POST', '/register', { name: 'Someone', cell: '58771234', password: 'xxxx' }, true);
+    assert((await api('GET', '/partners?is_customer=1&q=Palesa')).some(p => /guest-wifi/.test(p.tags || ''))); // added to contacts
+    await g('POST', '/login', { cell: '58771234', password: 'wrong' }, true);
+    gtok = (await g('POST', '/login', { cell: '58771234', password: 'pa55' })).token;
+    await g('GET', '/me');
+    // Wi-Fi: the phone is logged in to the MikroTik hotspot (trial login with its MAC); routers on the internet are refused
+    const wf = await g('POST', '/wifi', { mac: 'aa-bb-cc-11-22-33', ip: '10.5.50.12', login: 'http://10.5.50.1/login', dst: 'http://example.com/' });
+    assert(wf.action === 'http://10.5.50.1/login' && wf.fields.username === 'T-AA:BB:CC:11:22:33' && wf.fields.dst === 'http://example.com/');
+    await g('POST', '/wifi', { mac: 'aa-bb-cc-11-22-33', login: 'https://evil.example.com/login' }, true);
+    // menu: guest categories only, nothing sold by weight
+    const menu = await g('GET', '/menu'); const items = menu.flatMap(c => c.products);
+    const burger = items.find(p => p.name.startsWith('Beef Burger')), coke = items.find(p => p.name.startsWith('Coca-Cola'));
+    assert(burger && coke && items.every(p => p.price > 0));
+    // table by number ("t2", "T2", "2" all work); ordering without a table is refused
+    await g('POST', '/order', { items: [{ product_id: burger.id, qty: 1 }] }, true);
+    await g('POST', '/table', { table: 'T99' }, true);
+    const fl = await api('GET', '/pos/floors'); const freeT = fl.flatMap(f => f.tables).find(t => !t.order_id && /^T\d+$/.test(t.name));
+    const jt = await g('POST', '/table', { table: freeT.name.toLowerCase() }); assert.strictEqual(jt.table.name, freeT.name);
+    // order: prices come from the server, made-up products and silly quantities are refused
+    await g('POST', '/order', { items: [{ product_id: burger.id, qty: 0 }] }, true);
+    await g('POST', '/order', { items: [{ product_id: 999999, qty: 1 }] }, true);
+    const o1 = await g('POST', '/order', { items: [{ product_id: burger.id, qty: 2, note: 'well done' }, { product_id: coke.id, qty: 2, unit_price: 1 }], note: 'We are in a hurry' });
+    assert.strictEqual(o1.status, 'new'); assert(o1.total > 0 && o1.total <= round(burger.price * 2 + coke.price * 2)); // promotions apply; the guest's unit_price is ignored
+    // the waiter is alerted on the till: the table shows it, the alert lists the items
+    let al = await api('GET', '/pos/guest-requests'); const a1 = al.find(x => x.id === o1.id);
+    assert(a1 && a1.kind === 'order' && a1.guest_name === 'Palesa Mokoena' && a1.table_name === freeT.name && a1.items.some(i => i.name.startsWith('Beef Burger') && i.note === 'well done'));
+    assert((await api('GET', '/pos/floors')).flatMap(f => f.tables).find(t => t.id === freeT.id).guest_alerts >= 1);
+    // a second order is declined by the waiter with a reason – the guest sees it
+    const o2 = await g('POST', '/order', { items: [{ product_id: coke.id, qty: 1 }] });
+    await api('POST', `/pos/guest-requests/${o2.id}/decline`, { reason: 'Out of Coke' });
+    await api('POST', `/pos/guest-requests/${o2.id}/accept`, {}, true);                            // already handled
+    // accept the first: the table's order opens and goes to the kitchen and bar displays
+    const rsx = (await api('GET', '/pos/terminals')).find(t => t.id === rest.id); const rsid = rsx.open_session_id || (await api('POST', '/pos/sessions/open', { terminal_id: rest.id, opening_cash: 0 })).id;
+    const acc = await api('POST', `/pos/guest-requests/${o1.id}/accept`, { session_id: rsid });
+    let ord = await api('GET', '/pos/orders/' + acc.order_id);
+    assert.strictEqual(ord.table_id, freeT.id); assert.strictEqual(round(ord.total), o1.total); assert(/We are in a hurry/.test(ord.notes || ''));
+    assert(ord.lines.every(l => l.kitchen_status === 'sent'));
+    assert((await api('GET', '/pos/kitchen?station=kitchen')).some(t => t.order_id === ord.id && t.lines.some(l => l.note === 'well done')));
+    let me = await g('GET', '/me');
+    assert(me.order && me.order.id === ord.id && me.order.total === o1.total && me.requests.some(q => q.id === o2.id && q.status === 'declined' && q.reason === 'Out of Coke'));
+    // "add to the order": the waiter's till holds an old copy – it cannot overwrite what the guest added (409), the new copy saves
+    const o3 = await g('POST', '/order', { items: [{ product_id: coke.id, qty: 1 }] });
+    await api('POST', `/pos/guest-requests/${o3.id}/accept`, { session_id: rsid, send: true });
+    const stale = await fetch(base + `/api/pos/orders/${ord.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ rev: ord.rev, lines: ord.lines.map(l => ({ id: l.id, product_id: l.product_id, qty: l.qty, note: l.note })) }) });
+    assert.strictEqual(stale.status, 409);
+    await api('POST', `/pos/orders/${ord.id}/pay`, { rev: ord.rev, payments: [{ method_id: M('Cash').id, amount: 1000 }] }, true); // the till's total is stale
+    ord = await api('GET', '/pos/orders/' + ord.id); assert.strictEqual(ord.lines.length, 3); assert.strictEqual(round(ord.total), round(o1.total + o3.total));
+    // call the waiter, ask for the bill (asking twice does not spam), the waiter marks them done
+    const c1 = await g('POST', '/call', { kind: 'call' }); const c2 = await g('POST', '/call', { kind: 'call' }); assert(c2.again && c2.id === c1.id);
+    const b1 = await g('POST', '/call', { kind: 'bill' });
+    await api('POST', `/pos/guest-requests/${c1.id}/done`); await api('POST', `/pos/guest-requests/${b1.id}/done`);
+    // pay the bill from the phone with My Wallet (demo): approval closes the sale, fiscal receipt and all
+    me = await g('GET', '/me'); assert(me.pay.mywallet && me.order.total === round(ord.total));
+    let pay = await g('POST', '/pay', { channel: 'wallet' });
+    assert(pay.status === 'waiting' && pay.code && pay.amount === round(ord.total));
+    await g('POST', '/order', { items: [{ product_id: coke.id, qty: 1 }] }, true);                     // no ordering while a payment waits
+    pay = await g('POST', `/pay/${pay.id}/simulate`, { outcome: 'approve' });
+    assert(pay.paid && pay.number && /^\/r\//.test(pay.receipt_url));
+    const paidOrd = await api('GET', '/pos/orders/' + ord.id);
+    assert(paidOrd.status === 'paid' && paidOrd.payments.some(p => p.reference === 'MW ' + pay.code));
+    al = await api('GET', '/pos/guest-requests'); assert(al.some(x => x.kind === 'pay' && x.status === 'info' && /Paid/.test(x.note)));
+    // after paying the guest is let go of the table: the next party's bill is not theirs to see
+    me = await g('GET', '/me'); assert(!me.order && !me.table && me.closed && me.closed.number === pay.number);
+    // a waiter declines-or-accepts nothing twice; a second guest can only use a table QR when "scan the table QR" is required
+    await api('PUT', '/guest-admin/settings', { require_qr: true, auto_accept: true });
+    await g('POST', '/table', { table: freeT.name }, true);
+    const tcard = (await api('GET', '/guest-admin/tables')).tables.find(t => t.id === freeT.id);
+    const viaQr = await g('POST', '/table', { token: tcard.token }); assert(viaQr.via_qr);
+    const info = await g('GET', '/info?t=' + tcard.token); assert(info.table.name === freeT.name && info.me.name === 'Palesa Mokoena');
+    // auto-accept (guests who scanned the table QR): straight to the kitchen, the waiter only gets a notice
+    const o4 = await g('POST', '/order', { items: [{ product_id: burger.id, qty: 1 }] }); assert.strictEqual(o4.status, 'accepted');
+    al = await api('GET', '/pos/guest-requests'); const a4 = al.find(x => x.id === o4.id); assert(a4 && a4.status === 'info' && a4.order_id);
+    assert((await api('GET', '/pos/orders/' + a4.order_id)).lines.every(l => l.kitchen_status === 'sent'));
+    await api('POST', `/pos/guest-requests/${o4.id}/done`);
+    // a new table code switches the old QR off
+    await api('POST', `/guest-admin/tables/${freeT.id}/new-code`); await g('POST', '/table', { token: tcard.token }, true);
+    // staff reset a forgotten password; guests list
+    const gl = await api('GET', '/guest-admin/guests'); const pal = gl.find(x => x.cell === '58771234'); assert(pal && pal.orders >= 2 && pal.wifi_at);
+    const np = await api('POST', `/guest-admin/guests/${pal.id}/reset-password`); await g('GET', '/me', null, true);   // signed out everywhere
+    gtok = (await g('POST', '/login', { cell: '58771234', password: np.password })).token; assert(gtok);
+    await api('POST', `/pos/orders/${a4.order_id}/void`, { reason: 'test' });
+    // ---- hotel / lodge rooms: link the room (QR, or room number + the cell number on the booking), room service charged to the room, housekeeping, the room bill
+    await api('PUT', '/guest-admin/settings', { require_qr: false, auto_accept: false });
+    const rt = await api('POST', '/room-types', { name: 'Guest double', rate: 900, capacity: 2 });
+    const rmA = await api('POST', '/rooms', { name: 'Room 41', room_type_id: rt.id });
+    const bkA = await api('POST', '/bookings', { room_id: rmA.id, guest_name: 'Palesa Mokoena', guest_phone: '+266 5877 1234', check_in: todayStr, check_out: new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10), check_in_now: true });
+    assert.strictEqual(bkA.status, 'checked_in');
+    const rcard = (await api('GET', '/guest-admin/tables')).rooms.find(x => x.id === rmA.id); assert(rcard && /\/room\/[\w-]{20}$/.test(rcard.url));
+    const ri = await g('GET', '/info?r=' + rcard.token); assert(ri.room.name === 'Room 41' && ri.has_rooms);
+    // a typed room number needs the cell on the booking: another guest is refused
+    const other = await g('POST', '/register', { name: 'Stranger', cell: '62009988', password: 'abcd' });
+    const keep = gtok; gtok = other.token; await g('POST', '/room', { room: '41' }, true); gtok = keep;
+    const jr = await g('POST', '/room', { room: 'room 41' }); assert(jr.room.name === 'Room 41' && !jr.via_qr);
+    me = await g('GET', '/me'); assert(me.stay && me.stay.room === 'Room 41' && me.stay.rate === 900 && me.stay.balance >= 900 && me.topics.clean);
+    // room service → reception accepts at the front desk → kitchen, charged to the room (shows on the room bill)
+    const ro = await g('POST', '/order', { to: 'room', items: [{ product_id: burger.id, qty: 1, note: 'no onions' }] });
+    const fd = await api('GET', '/rooms/guest-requests'); const fr = fd.find(x => x.id === ro.id); assert(fr && fr.place === 'Room 41' && fr.items[0].note === 'no onions');
+    const acr = await api('POST', `/rooms/guest-requests/${ro.id}/accept`, {}); assert(acr.charged_to_room);
+    const rord = await api('GET', '/pos/orders/' + acr.order_id); assert(rord.status === 'paid' && /Room 41/.test(rord.tab_name) && rord.payments.some(p => p.kind === 'account') && rord.lines.every(l => l.kitchen_status === 'sent'));
+    assert((await api('GET', '/pos/kitchen?station=kitchen')).some(t => t.order_id === rord.id));
+    me = await g('GET', '/me'); assert(me.stay.restaurant.some(x => x.number === rord.number) && me.stay.balance === round(me.stay.room_total + rord.total));
+    // housekeeping request: room goes on the housekeeping list; reception marks it done; the guest is told
+    const hk = await g('POST', '/service', { topic: 'clean' }); assert((await g('POST', '/service', { topic: 'clean' })).again);
+    await g('POST', '/service', { topic: 'other' }, true);                                             // "other" needs words
+    assert((await api('GET', '/rooms')).find(x => x.id === rmA.id).housekeeping === 'dirty');
+    assert((await api('GET', '/rooms')).find(x => x.id === rmA.id).guest_alerts >= 1);
+    assert((await api('GET', '/pos/guest-requests')).some(x => x.id === hk.id && x.topic_name === 'Clean my room'));
+    await api('POST', `/rooms/guest-requests/${hk.id}/done`);
+    me = await g('GET', '/me'); assert(me.requests.some(q => q.id === hk.id && q.status === 'done'));
+    // check-out lets the phone go of the room; the room service is on the guest bill (their account)
+    const co = await api('POST', `/bookings/${bkA.id}/checkout`, {}); assert(co.number);
+    me = await g('GET', '/me'); assert(!me.stay);
+    await g('POST', '/service', { topic: 'towels' }, true);
+    await api('PUT', '/guest-admin/settings', { require_qr: false, auto_accept: false, enabled: false }); await api('PUT', '/mywallet/settings', { enabled: false });
+    ok('Guest Wi-Fi & table ordering: sign-up / sign-in by cell number, hotspot login for the phone, table by number or QR, online menu, guest orders alert the waiter (accept → kitchen, decline with reason), stale tills cannot overwrite guest additions, call waiter / ask for the bill, pay the bill from the phone with My Wallet (sale closed and fiscalised), guest let go after paying, scan-only tables and auto-accept, new table codes, password reset; hotel rooms: room linked by QR or room number + booking cell, room service charged to the room, housekeeping requests, the running room bill, let go at check-out');
+  }
+  { // ---------- 1.30 materials calculator: customer requirement → materials, labour, extras → quotation
+    const vatId = (await api('GET', '/taxes'))[0].id;
+    const mkp = (name, price, cost, uom) => api('POST', '/products', { name, type: 'stock', uom, price, cost, tax_id: vatId, opening_qty: 100 });
+    const brick = await mkp('Stock brick NFX', 2.2, 1.5, 'Unit'), cement = await mkp('Cement 50kg PPC', 125, 100, 'Bag'), sand = await mkp('Building sand (m3)', 450, 300, 'm3');
+    await mkp('Brickforce 150mm roll', 95, 70, 'Roll');
+    let ind = await api('GET', '/calc/industries'); assert(ind.length === 4 && ind.every(i => i.installed === 0 && i.total >= 3));
+    const ins = await api('POST', '/calc/install', { industry: 'building' }); assert(ins.added === 7 && ins.linked >= 4);
+    assert.strictEqual((await api('POST', '/calc/install', { industry: 'building' })).added, 0);                     // not twice
+    await api('POST', '/calc/install', { keys: ['t_garments', 'c_event'] });
+    ind = await api('GET', '/calc/industries'); assert(ind.find(i => i.key === 'building').installed === 7 && ind.find(i => i.key === 'printing').installed === 1);
+    const list = await api('GET', '/calc/templates'); const wall = list.find(t => t.name === 'Brick or block wall'); assert(wall && list.length === 9);
+    const wt = await api('GET', '/calc/templates/' + wall.id);
+    assert(wt.lines.find(l => l.label === 'Stock bricks').product_id === brick.id && wt.lines.find(l => l.label.startsWith('Cement')).product_id === cement.id);
+    // 12 m × 2.4 m wall with 2 m² of windows, single skin, stock bricks
+    let r = await api('POST', `/calc/templates/${wall.id}/compute`, { inputs: { length: 12, height: 2.4, openings: 2, unit: 1, skins: 1 } });
+    const L = n => r.lines.find(l => l.label.startsWith(n));
+    assert.strictEqual(r.requirements.find(x => x.key === 'area').value, 26.8);
+    assert.strictEqual(L('Stock bricks').qty, 1464); assert.strictEqual(L('Stock bricks').unit_price, 2.2); assert.strictEqual(L('Stock bricks').total, 3220.8);
+    assert.strictEqual(L('Cement').qty, 4); assert.strictEqual(L('Building sand').qty, 1); assert.strictEqual(L('Brickforce').qty, 5);
+    assert(L('Maxi bricks').off && L('Concrete blocks').off);                                                         // not this kind of wall
+    assert(r.missing.includes('Bricklaying') && L('Bricklaying').qty === 26.8);                                        // no labour rate yet
+    await api('POST', `/calc/templates/${wall.id}/quote`, { inputs: { length: 12, height: 2.4, openings: 2 }, customer_name: 'Mohapi Builders' }, true);  // labour has no price
+    // double skin, blocks instead → different products; bad numbers refused
+    r = await api('POST', `/calc/templates/${wall.id}/compute`, { inputs: { length: 12, height: 2.4, openings: 2, unit: 1, skins: 2 } }); assert.strictEqual(L('Stock bricks').qty, 2927);
+    await api('POST', `/calc/templates/${wall.id}/compute`, { inputs: { length: -3 } }, true);
+    await api('POST', `/calc/templates/${wall.id}/compute`, { inputs: { length: 'abc' } }, true);
+    // the salesperson sets the bricklaying rate, takes 100 bricks off (customer has some), adds 10% markup on materials
+    const over = { [L('Bricklaying').line_id]: { unit_price: 85 }, [L('Stock bricks').line_id]: { qty: 2827 } };
+    r = await api('POST', `/calc/templates/${wall.id}/compute`, { inputs: { length: 12, height: 2.4, openings: 2, skins: 2 }, overrides: over, markup_pct: 10 });
+    assert.strictEqual(L('Stock bricks').qty, 2827); assert.strictEqual(L('Stock bricks').unit_price, 2.42); assert.strictEqual(L('Bricklaying').total, round(53.6 * 85));
+    assert(!r.missing.length && r.totals.labour === round(53.6 * 85) && r.totals.total === round(r.totals.materials + r.totals.labour + r.totals.other));
+    // the quotation: a new customer, lines without VAT as in Sales, same total, remembers the calculation
+    const q = await api('POST', `/calc/templates/${wall.id}/quote`, { inputs: { length: 12, height: 2.4, openings: 2, skins: 2 }, overrides: over, markup_pct: 10, customer_name: 'Mohapi Builders', customer_phone: '58112233', valid_days: 14 });
+    const so = await api('GET', '/sales/' + q.id);
+    assert(so.status === 'quote' && /^Q\//.test(so.quote_number) && so.partner_name === 'Mohapi Builders' && so.calc_template_id === wall.id && /Wall length: 12 m/.test(so.notes));
+    assert.strictEqual(Number(so.total), r.totals.total);   // the calculator shows exactly what the quotation says
+    assert.strictEqual(so.lines.length, r.lines.filter(l => l.included).length);
+    assert(so.lines.some(l => l.product_id === brick.id && Number(l.qty) === 2827 && Number(l.line_total) === round(2827 * 2.42)));
+    const saved = typeof so.calc_inputs === 'string' ? JSON.parse(so.calc_inputs) : so.calc_inputs; assert(saved.inputs.skins === 2 && saved.markup_pct === 10);
+    // switching a line off leaves it out of the quotation
+    const q2 = await api('POST', `/calc/templates/${wall.id}/quote`, { inputs: { length: 5, height: 2 }, overrides: { [L('Bricklaying').line_id]: { off: true }, [L('Brickforce').line_id]: { off: true } }, partner_id: so.partner_id });
+    assert(!(await api('GET', '/sales/' + q2.id)).lines.some(l => /Bricklaying|Brickforce/.test(l.description)));
+    // the garment calculator: choices carry numbers (30 adult shirts → 50.5 m fabric, 252 buttons)
+    const gar = list.find(t => t.name.startsWith('Garments'));
+    const rg = await api('POST', `/calc/templates/${gar.id}/compute`, { inputs: { qty: 30, garment: 1, size: 1 } });
+    assert.strictEqual(rg.lines.find(l => l.label.startsWith('Fabric')).qty, 50.5); assert.strictEqual(rg.lines.find(l => l.label === 'Buttons').qty, 252);
+    assert.strictEqual(rg.lines.find(l => l.label === 'Zips').off, true);
+    // the owner's own calculator: formulas are checked; cost-plus pricing; a rate and a price formula
+    await api('POST', '/calc/templates', { name: 'Bad', inputs: [{ key: 'area', label: 'Area', type: 'number' }], lines: [{ label: 'x', formula: 'area * (2' }] }, true);
+    await api('POST', '/calc/templates', { name: 'Bad', inputs: [{ key: 'area', label: 'Area', type: 'number' }], lines: [{ label: 'x', formula: 'aera * 2' }] }, true);
+    await api('POST', '/calc/templates', { name: 'Bad', inputs: [{ key: 'if', label: 'If', type: 'number' }], lines: [{ label: 'x', formula: '1' }] }, true);
+    await api('POST', '/calc/templates', { name: 'Bad', inputs: [{ key: 'a', label: 'A', type: 'number' }], lines: [{ label: 'x', formula: 'require(1)' }] }, true);
+    const own = await api('POST', '/calc/templates', { name: 'Paving 60 mm', industry: 'building', pricing: 'cost_plus', markup_pct: 20,
+      inputs: [{ key: 'area', label: 'Area', type: 'number', unit: 'm²', default: 10, min: 1 }, { key: 'far', label: 'Distance', type: 'select', default: 0, options: [{ label: 'In town', value: 0, vars: { km: 10 } }, { label: 'Outside town', value: 1, vars: { km: 60 } }] }],
+      lines: [{ label: 'Cement', product_id: cement.id, formula: 'area / 10', unit: 'bags' }, { label: 'Sand', product_id: sand.id, formula: 'area * 0.05', unit: 'm³', round_to: 0.5 },
+        { kind: 'labour', label: 'Laying', formula: 'area', unit: 'm²', unit_price: 60 }, { kind: 'other', label: 'Delivery', formula: '1', unit: 'trip', price_formula: 'km * 2 * 12' }] });
+    const ro = await api('POST', `/calc/templates/${own.id}/compute`, { inputs: { area: 40, far: 1 } });
+    const c1 = ro.lines.find(l => l.label === 'Cement');
+    assert.strictEqual(c1.qty, 4); assert.strictEqual(c1.unit_price, round(100 * 1.2 * 1.15)); assert.strictEqual(c1.basis, 'cost');   // cost + 20% + VAT
+    assert.strictEqual(ro.lines.find(l => l.label === 'Laying').total, 2400); assert.strictEqual(ro.lines.find(l => l.label === 'Delivery').total, 1440);
+    // from a bill of materials (Manufacturing): 100 loaves from a 50-per-mix recipe → twice each component
+    const boms = await api('GET', '/mrp/boms');
+    if (boms.length) {
+      const fb = await api('POST', '/calc/from-bom', { bom_id: boms[0].id });
+      const bt = await api('GET', '/calc/templates/' + fb.id); assert(bt.pricing === 'cost_plus' && bt.lines.some(l => l.kind === 'labour'));
+      const rb = await api('POST', `/calc/templates/${fb.id}/compute`, { inputs: { qty: Number(boms[0].output_qty) * 2 } });
+      assert(rb.lines.filter(l => l.kind === 'material').every(l => l.raw > 0));
+    }
+    // copy and delete; quotations made with a deleted calculator stay
+    const cp = await api('POST', `/calc/templates/${own.id}/copy`); assert((await api('GET', '/calc/templates/' + cp.id)).name === 'Paving 60 mm (copy)');
+    await api('DELETE', `/calc/templates/${cp.id}`); assert(!(await api('GET', '/calc/templates')).some(t => t.id === cp.id));
+    // ---- 1.31: each line offers a menu built from the product list; a job combines several calculations and extra items
+    const face = await mkp('Face brick red', 4.5, 3, 'Unit'); await mkp('Sandpaper 120 grit', 8, 4, 'Sheet');
+    for (const [n2, pr2, u2] of [['Plaster sand (m3)', 420, 'm3'], ['PVA paint 20L white', 899, 'Tin'], ['Roller and tray set', 89, 'Set']]) await mkp(n2, pr2, pr2 * 0.7, u2);
+    const frame = await api('POST', '/products', { name: 'Steel door frame 813mm', type: 'stock', uom: 'Unit', price: 650, cost: 480, tax_id: vatId, opening_qty: 5 });
+    let rm = await api('POST', `/calc/templates/${wall.id}/compute`, { inputs: { length: 12, height: 2.4, openings: 2 } });
+    const bl = rm.lines.find(l => l.label === 'Stock bricks');
+    assert(bl.choices.some(c => c.id === face.id) && bl.choices.some(c => c.id === brick.id) && !bl.choices.some(c => /Brickforce/.test(c.name)));   // whole words: not Brickforce
+    assert(!rm.lines.find(l => l.label === 'Building sand').choices.some(c => /Sandpaper/.test(c.name)));
+    rm = await api('POST', `/calc/templates/${wall.id}/compute`, { inputs: { length: 12, height: 2.4, openings: 2 }, overrides: { [bl.line_id]: { product_id: face.id } } });
+    const fb2 = rm.lines.find(l => l.label === 'Stock bricks'); assert(fb2.product_id === face.id && fb2.unit_price === 4.5 && fb2.qty === 1464);
+    await api('POST', `/calc/templates/${wall.id}/compute`, { overrides: { [bl.line_id]: { product_id: cement.id } } }, true);     // not on this line's menu
+    assert((await api('GET', '/calc/product-menu?from=' + encodeURIComponent('brick'))).length === 2);
+    const menu = await api('GET', '/calc/menu'); assert(menu.some(c => c.products.some(p => p.id === frame.id && p.price === 650)));
+    // the job: wall + its plaster (both sides) + paint, labour off, plus 2 door frames from the menu
+    const plaster = list.find(t => t.name === 'Plastering'), paintT = list.find(t => t.name.startsWith('Painting'));
+    const offLabour = async tid => Object.fromEntries((await api('GET', '/calc/templates/' + tid)).lines.filter(l => l.kind === 'labour').map(l => [l.id, { off: true }]));
+    const job = { parts: [
+      { template_id: wall.id, title: 'Boundary wall', inputs: { length: 12, height: 2.4, openings: 2 }, overrides: await offLabour(wall.id) },
+      { template_id: plaster.id, inputs: { area: 53.6 }, overrides: await offLabour(plaster.id) },
+      { template_id: paintT.id, inputs: { area: 53.6, coats: 2, primer: 0 }, overrides: await offLabour(paintT.id) }],
+      extras: [{ product_id: frame.id, qty: 2 }] };
+    const jc = await api('POST', '/calc/job/compute', job);
+    assert.strictEqual(jc.parts.length, 3); assert.strictEqual(jc.parts[0].title, 'Boundary wall');
+    const cem = jc.lines.filter(l => l.product_id === cement.id);
+    // cement for the wall (3.66 bags) and the plaster (6.33 bags) added first, rounded once: 10 bags, not 4 + 7 = 11
+    assert.strictEqual(cem.length, 1); assert.strictEqual(cem[0].qty, 10); assert(cem[0].combined && cem[0].sections.length === 2);
+    assert(jc.lines.some(l => l.product_id === frame.id && l.qty === 2 && l.total === 1300));
+    assert.strictEqual(jc.totals.total, round(jc.lines.reduce((a, l) => a + l.total, 0)));
+    // not combined: one line per part, named after the part
+    const js = await api('POST', '/calc/job/compute', { ...job, combine: false });
+    assert.strictEqual(js.lines.filter(l => l.product_id === cement.id).length, 2); assert(js.lines.some(l => l.description === 'Boundary wall – Cement 50kg PPC' && l.qty === 4));
+    // one quotation for the whole job, same total, remembers the job
+    const jq = await api('POST', '/calc/job/quote', { ...job, partner_id: so.partner_id, notes: 'Phase 1' });
+    const jso = await api('GET', '/sales/' + jq.id);
+    assert.strictEqual(Number(jso.total), jc.totals.total); assert.strictEqual(jso.lines.length, jc.lines.length);
+    assert(/Boundary wall: Wall length 12 m/.test(jso.notes) && /Plastering: /.test(jso.notes) && /plus 1 other item/.test(jso.notes));
+    const jsaved = typeof jso.calc_inputs === 'string' ? JSON.parse(jso.calc_inputs) : jso.calc_inputs;
+    assert(jsaved.job.parts.length === 3 && jsaved.job.extras[0].product_id === frame.id && jso.calc_template_id === wall.id);
+    assert.strictEqual(Number(jso.prices_incl), 1); assert(jso.lines.some(l => Number(l.line_total) === 1300));    // 2 × M 650 = M 1 300.00 exactly
+    // ordinary quotations can keep prices with VAT too; the invoice gets prices without VAT and the same amounts
+    const qi = await api('POST', '/sales', { partner_id: so.partner_id, prices_incl: 1, lines: [{ product_id: frame.id, description: 'Door frame', qty: 3, unit_price: 650, tax_rate: 15 }] });
+    assert.strictEqual(Number(qi.total), 1950); assert.strictEqual(Number(qi.tax_total), 254.35);
+    await api('POST', `/sales/${qi.id}/confirm`, {}); const inv = await api('POST', `/sales/${qi.id}/invoice`, {});
+    const invd = await api('GET', '/invoices/' + inv.invoice_id); assert(Number(invd.total) === 1950 && Math.abs(Number(invd.lines[0].unit_price) - 565.2174) < 0.001);
+    const qx = await api('POST', '/sales', { partner_id: so.partner_id, lines: [{ product_id: frame.id, description: 'Door frame', qty: 2, unit_price: 565.2174, tax_rate: 15 }] }); assert.strictEqual(Number(qx.prices_incl), 0);
+    await api('POST', '/calc/job/quote', { parts: [], extras: [], partner_id: so.partner_id }, true);
+    await api('POST', '/calc/job/quote', { ...job, parts: [job.parts[0]].map(p => ({ ...p, overrides: {} })), partner_id: so.partner_id }, true);   // labour has no price
+    ok('Materials calculator: ready-made calculators per industry linked to the products by name, wall 12 × 2.4 m → 1 464 bricks / 4 bags cement / 1 m³ sand / 5 brickforce rolls, choices that carry numbers, quantities and prices adjusted per quote, markup and cost-plus pricing, rates and price formulas, formulas checked, quotation in Sales with the same total that remembers the calculation, calculator from a bill of materials');
   }
   const adminToken = token;
   const pin = await api('GET', '/pin-users'); const kat = pin.find(u => u.name === 'Cashier Kat');

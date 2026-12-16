@@ -77,7 +77,7 @@ function embeddedDb() {
   const tls = readTls();
   const port = Number(process.env.PORT || saved.port || (tls ? 443 : 8069));
   const mode = process.env.MALUTI_MODE || (process.env.DB_HOST && fs.existsSync('/.dockerenv') ? 'docker' : 'server');
-  const { port: p } = await start({ port, host: saved.host || '0.0.0.0', dbConfig, configStore: store, embeddedDb: E ? E.api : null, mode, tls,
+  const { port: p } = await start({ port, host: saved.host || '0.0.0.0', dbConfig, configStore: store, embeddedDb: E ? E.api : null, mode, tls, dataDir,
     httpRedirectPort: tls ? Number(process.env.MALUTI_HTTP_REDIRECT_PORT || saved.http_redirect_port || 0) || null : null,
     pluginDirs: [path.join(__dirname, '..', 'plugins'), process.env.PLUGIN_DIR, winData ? path.join(dataDir, 'plugins') : null].filter(Boolean) });
   console.log(`S-ERP server edition running on ${tls ? 'https' : 'http'}://localhost:${p}  (configuration: ${cfgFile})`);

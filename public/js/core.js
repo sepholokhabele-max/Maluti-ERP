@@ -19,17 +19,20 @@ export async function api(method, url, body) {
       body: body === undefined ? undefined : JSON.stringify(body)
     });
   } catch (_) {
-    // plain words instead of "Failed to fetch"
-    throw new Error(L('Cannot reach S-ERP. Check that the shop computer is switched on and this device is on the same Wi-Fi or network, then try again. Nothing was saved.',
-      'Ha e khone ho fihlela S-ERP. Hlahloba hore khomputara ea lebenkele e butsoe ’me sesebelisoa sena se Wi-Fi kapa marang-rang a tšoanang, ebe u leka hape. Ha ho letho le bolokiloeng.'));
+    // plain words instead of "Failed to fetch"; .network tells the till it may carry on offline
+    throw Object.assign(new Error(L('Cannot reach S-ERP. Check that the shop computer is switched on and this device is on the same Wi-Fi or network, then try again. Nothing was saved.',
+      'Ha e khone ho fihlela S-ERP. Hlahloba hore khomputara ea lebenkele e butsoe ’me sesebelisoa sena se Wi-Fi kapa marang-rang a tšoanang, ebe u leka hape. Ha ho letho le bolokiloeng.')), { network: true });
   }
+  // through the Cloudflare tunnel: S-ERP itself is unreachable when Cloudflare answers 502–530 with its own page
+  if (res.status >= 502 && res.status <= 530 && !(res.headers.get('content-type') || '').includes('json'))
+    throw Object.assign(new Error(L('S-ERP cannot be reached at the moment (the office server or its internet connection is down). Nothing was saved.', 'S-ERP ha e fumanehe hajoale. Ha ho letho le bolokiloeng.')), { network: true, status: res.status });
   if (res.status === 413) throw new Error(L('That is too big to send – use a smaller file or photo.', 'Ke e kholo haholo – sebelisa faele kapa foto e nyane.'));
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
   if (res.status === 401 && state.token && !url.startsWith('/login') && !url.startsWith('/pin-login')) {
     setToken(null); location.hash = '#/login';
   }
-  if (!res.ok) throw new Error((data && data.error) || (res.status >= 500 ? L('Something went wrong on the server. Try again; if it keeps happening, note what you did and tell the administrator (Settings → Logs).', 'Ho na le phoso server. Leka hape; haeba e ntse e etsahala, bolella motsamaisi (Settings → Logs).') : `Request failed (${res.status})`));
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || (res.status >= 500 ? L('Something went wrong on the server. Try again; if it keeps happening, note what you did and tell the administrator (Settings → Logs).', 'Ho na le phoso server. Leka hape; haeba e ntse e etsahala, bolella motsamaisi (Settings → Logs).') : `Request failed (${res.status})`)), { status: res.status });
   return data;
 }
 export const GET = u => api('GET', u), POST = (u, b) => api('POST', u, b ?? {}), PUT = (u, b) => api('PUT', u, b), DEL = u => api('DELETE', u);

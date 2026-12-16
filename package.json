@@ -1,7 +1,7 @@
 {
   "name": "maluti-erp",
   "productName": "Maluti ERP",
-  "version": "1.29.1",
+  "version": "1.33.0",
   "description": "S-ERP by Smartel Money: ERP and point of sale for every kind of business in Lesotho.",
   "main": "electron/main.js",
   "author": "Smartel Money",
@@ -10,7 +10,7 @@
     "start": "electron .",
     "server": "node server/standalone.js",
     "dist": "node build/build-all.js",
-    "test": "node server/test/smoke.js",
+    "test": "node server/test/smoke.js && node server/test/assistant.js",
     "installer": "node build/make-installer.js",
     "dist:x64": "node build/build-all.js x64",
     "dist:ia32": "node build/build-all.js ia32"

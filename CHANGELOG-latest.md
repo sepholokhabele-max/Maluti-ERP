@@ -1,11 +1,120 @@
+## S-ERP 1.33.0
+
+**Hosted server on Oracle Cloud (Always Free) with its own https address** (see [docs/ORACLE-CLOUD.md](docs/ORACLE-CLOUD.md)).
+
+- **One-command installer** `deploy/oracle/install.sh` for Ubuntu 22.04 / 24.04 (Arm or Intel; Oracle, or any other server): Docker, MySQL 8, S-ERP, https, firewall (including Oracle's own iptables rules), swap on small servers, new passwords and setup key. Re-run it to change the address; data is kept.
+- **The web address, four ways:** a free address from the IP (`…sslip.io`, no account), a free DuckDNS name (`name.duckdns.org`, pointed automatically), your own domain (Let's Encrypt certificate by Caddy), or a Cloudflare Tunnel (no open ports).
+- **Fully automatic option:** `deploy/oracle/cloud-init.yaml` – paste it when creating the Oracle server and S-ERP installs itself.
+- **Daily database backups in the hosted version** (new `backup` service, 30 kept), plus `backup-now.sh`, `restore.sh` (also restores a desktop / office-server backup, to move a business to the cloud; makes a safety backup first) and `update.sh` (backs up, pulls the new version, rebuilds).
+- **Tested:** the installer run on Ubuntu 24.04 (up to pulling the containers, which this test machine cannot reach); compose file checked; backup, restore (incl. two backups in the same second and the safety backup) and the daily backup loop with retention run against MySQL. Fixed while testing: a failed manual backup left a partial file; a restore in the same minute as its safety backup restored the wrong data.
+
+## S-ERP 1.32.0
+
+**Thuso, the built-in assistant; WhatsApp; Cloudflare Tunnel built in; selling offline in the browser** (see [docs/ASSISTANT.md](docs/ASSISTANT.md) and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
+
+- **Thuso – the assistant (✦ on every screen, and a Thuso tile):**
+  - **How to use S-ERP:** step-by-step answers with buttons to the right screen; knows the screens each person may open, the setup guide and the field notes.
+  - **Setting up:** recommends the kinds of business and modules from a description ("a tavern and a small butchery"), walks through the setup guide, fills in company details, adds products and contacts.
+  - **Everyday jobs:** draft purchase orders for low stock (per supplier), payment reminders, the business brief – now or on a schedule (*Assistant → Automations*).
+  - **Insights:** sales trend, margin and products below cost, stock running out / dead / expiring, overdue debtors and supplier bills, cash-up differences and refund patterns, lapsed customers, setup gaps; daily log.
+  - **Safe by design:** every change is a preview the person confirms; same permissions, approval limits and activity log as on screen; re-order makes drafts only.
+  - **AI model optional:** Claude (Anthropic) recommended, or any OpenAI-compatible server (e.g. Ollama in the office). Without one – or without internet – Thuso answers from built-in knowledge. Figures can be kept off the AI service.
+- **WhatsApp (Business Cloud API):** link a number with a code sent from that phone; ask questions, get the brief, and confirm jobs with *YES 45* from anywhere; scheduled results to WhatsApp. Signed webhook only, roles chosen by the administrator, remote-work rules apply, full message log.
+- **Online access – Cloudflare Tunnel built in** (*Settings → Online access*): paste the tunnel token; S-ERP installs, runs, watches and restarts `cloudflared`, and uses the address for receipt QR codes, links and WhatsApp. Docker: `--profile tunnel`.
+- **Online and offline:** a till in the browser keeps selling when S-ERP cannot be reached (also when the tunnel is down); sales are kept on the device, marked *OFFLINE SALE* on the receipt, and sent automatically when the connection returns – once only, at the time they were made. The app opens with no connection through the https address.
+- **Migrations 37–38.**
+- **Fixed:** two date-dependent checks in the smoke test (asset disposal in a later month).
+- **Tested:** smoke (all checks), new `server/test/assistant.js` (fake Claude and Meta servers, stand-in cloudflared, offline sync incl. two tills sending the same sale at once), new browser test ui40 (panel, confirm, insights, automations, WhatsApp and Online access screens, selling with the network cut and syncing).
+
+## S-ERP 1.31.0
+
+**One quotation for a whole job, and menus built from your product list** (see [docs/CALCULATOR.md](docs/CALCULATOR.md)).
+
+- **Jobs:** add several calculations to one job (a wall + its plaster + the paint) and any other items, then make **one quotation**.
+  - The same product from different parts goes on one line, with the exact needs added before rounding: wall cement 3.5 + plaster cement 6.3 bags → 10 bags, not 11.
+  - Each part can be renamed, changed or removed. *🧮 Recalculate* on the quotation reopens the whole job.
+- **Product menu:** S-ERP builds a menu from your product list, by category, searchable by name, code or barcode. The salesperson adds any item to the job with a quantity, for example door frames, padlocks or delivery.
+- **Calculator lines offer your own products:** each line can have a **Choose from** menu (words in the name, or `category: Paint`), so the salesperson picks *Face brick red* instead of the stock brick and the price follows.
+  - Ready-made lines get their menu automatically.
+  - Matching is by whole words (bricks, not Brickforce; sand, not sandpaper).
+- **Better auto-linking:** when several products fit a ready-made line ("sand"), the one sharing most words with the line wins (*Building sand* for the wall, *Plaster sand* for plastering).
+  - Calculators added under 1.30 keep their links; check the sand line and use its menu if needed.
+- **Prices include VAT on quotations:** a new option on every quotation; calculator quotations use it.
+  - Every line is exactly quantity × price (2 × M 650 = M 1 300.00, where Sales' net-then-VAT rounding could give M 1 299.99).
+  - Invoices still get prices without VAT and the same amounts.
+- **Migration 36.**
+- **Tested:**
+  - smoke: 193 checks, including jobs, combining, menus, prices with VAT through to the invoice;
+  - new browser test ui39;
+  - ui10, ui13, ui37 and ui38 re-run clean.
+
+## S-ERP 1.30.0
+
+**Materials calculator: from the customer's requirement to a quotation** (see [docs/CALCULATOR.md](docs/CALCULATOR.md)).
+
+- ***Sales → Materials calculator*:** type what the customer wants (wall size, area to paint, guests, number of shirts…). S-ERP works out the materials, labour and extras.
+  - **Waste:** a waste allowance is added to each material.
+  - **Packs:** quantities are rounded up to what you sell (bags, 20 L and 5 L tins, 6 m lengths, half cubes, packs).
+  - **Prices:** each line is priced from your own products.
+  - **Stock:** lines warn when there is not enough in stock.
+- **Adjust one quotation without changing the calculator:** quantities, prices, lines off, markup on materials. Then **Make the quotation**.
+  - The quotation opens in Sales with exactly the same total.
+  - It records what was calculated; *🧮 Recalculate* on the quotation brings it all back.
+- **18 ready-made calculators**, added per industry, with materials linked to your products by name:
+  - **Building & hardware:** brick / block wall, slab, plaster, paint, roof sheeting, tiling, fencing.
+  - **Workshops & manufacturing:** burglar bars, cupboards, bread batch, and a calculator from **any bill of materials**.
+  - **Catering & events:** catering per guest, tents / chairs / tables, drinks.
+  - **Printing, signage & tailoring:** banners, signboards, flyers and cards, garments and uniforms.
+  - Each states its rules of thumb. Labour and fees start without a rate: S-ERP never invents prices.
+- **Managers can change everything or build their own:**
+  - requirements (numbers, choices that carry numbers, worked-out values);
+  - lines with formulas, waste %, pack size and rounding;
+  - a product, rate or price formula per line;
+  - pricing at selling price or cost plus markup.
+  Formulas use a small safe language (no code runs) and are checked with plain messages.
+- **Quotation prices** are kept to 6 decimals, so 2 827 bricks at M 2.42 come to exactly M 6 841.34.
+- **Migration 35.**
+- **Tested:**
+  - smoke: 193 checks;
+  - browser test ui38;
+  - quotation and table-ordering screens re-run (ui10, ui13, ui37).
+
 ## S-ERP 1.29.1
 
-**Fix: the built-in database now works on new computers.**
+**Guest Wi-Fi, ordering from the table, and hotel room requests** (see [docs/GUEST.md](docs/GUEST.md)).
 
-- On a new installation, *Use the built-in database* failed with "Host '127.0.0.1' is not allowed to connect to this MySQL server", and daily backups came out empty.
-- S-ERP now sets up the database's administrator account so that it can log in, the first time and every time after that.
-- Installations that already hit this error repair themselves after updating: open S-ERP and choose *Use the built-in database* again.
-- Closing S-ERP now stops the built-in database cleanly instead of forcing it to stop.
+- **Guests use their own phone.** They join the Wi-Fi, sign up once (name, cell number, password), give their table number or scan the table QR, and order from the online menu.
+- **Waiters are alerted:**
+  - every restaurant till beeps;
+  - the 🔔 button pulses;
+  - the table glows on the floor plan.
+  The waiter accepts (to the kitchen / bar display, added to the table's bill) or declines with a reason the guest sees.
+- **Guests follow their bill live** (ordered → being prepared → ready → served), call the waiter, ask for the bill, or **pay it from the phone** with My Wallet or another wallet.
+  - The sale is closed and fiscalised on approval.
+  - The receipt opens on the phone, and the waiter gets a notice.
+- **Hotels and lodges:** the QR in each room (or the room number plus the cell number on the booking) links the guest's phone to their stay.
+  - **Room service** goes to the kitchen and is charged to the room.
+  - **Requests:** cleaning (puts the room on the housekeeping list), towels, maintenance, laundry, late check-out, wake-up call, the bill.
+  - **Room bill:** the guest sees it so far.
+  - **Front desk:** requests show under *Rooms → Front desk* and on the tills.
+- **Wi-Fi:** show the network and password (with a join-QR), or make S-ERP the captive portal of a **MikroTik hotspot**.
+  - Trial login or a shared hotspot user.
+  - S-ERP gives the RouterOS commands and a ready `login.html`.
+- **Settings → Guest Wi-Fi & table ordering:**
+  - options: auto-accept, scan-only tables, phone payments, room charging, add guests to Contacts;
+  - printable table and room cards;
+  - new codes for lost cards;
+  - the list of guests.
+- **Categories** can be hidden from the guests' menu.
+- **Safety:**
+  - Open orders have a revision, so a till holding an old copy can no longer overwrite items a guest added, or take payment against an out-of-date total.
+  - Guests are let go of a table when its bill is paid and of a room at check-out.
+  - Wrong passwords lock out, and the public pages are rate-limited.
+- **Migration 34.**
+- **Tested:**
+  - smoke: 192 checks, including the full table and room flows;
+  - browser test ui37 (phone and till together);
+  - existing UI groups re-run.
 
 ## S-ERP 1.29.0
 

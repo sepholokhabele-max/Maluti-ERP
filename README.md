@@ -355,6 +355,32 @@ Refunds as *My Wallet* go back to the customer's wallet. The shop needs enough i
 
 S-ERP only uses My Wallet's public POS API (v4), signed with the shop key held on the S-ERP server – never core banking. See [docs/MYWALLET.md](docs/MYWALLET.md).
 
+## 5d. Guest Wi-Fi, ordering from the table and hotel room requests (v1.29.1)
+
+Patrons sign in on the guest Wi-Fi with their cell number. They give their **table number** (or scan the table QR) and order from the online menu. The waiter is alerted on the tills and accepts the order, which then goes to the kitchen / bar.
+
+Guests follow their bill and can pay it from the phone with My Wallet. Hotel and lodge guests scan the QR in their room for room service (charged to the room), housekeeping and other requests, and to see their room bill.
+
+The Wi-Fi password can be shown after sign-in, or S-ERP can be the captive portal of a MikroTik hotspot. Switch it on under *Settings → Guest Wi-Fi & table ordering*. See [docs/GUEST.md](docs/GUEST.md).
+
+## 5e. Materials calculator – from the customer's requirement to a quotation (v1.30)
+
+*Sales → Materials calculator* turns what the customer asks for (a 12 m wall, 80 m² to paint, 100 guests, 30 school shirts…) into the materials, labour and extras. They are priced from your own products and rounded to the packs you sell.
+
+You can adjust them for that one job, then make the quotation in one step. Ready-made calculators come for building & hardware, workshops & manufacturing (including any bill of materials), catering & events, and printing, signage & tailoring. Every one can be changed, and managers can build their own with simple formulas.
+
+Since 1.31 several calculations and any items from a menu built from your product list combine into **one quotation for the whole job** (wall + plaster + paint + door frames). Each calculator line can also offer a menu of your own matching products. See [docs/CALCULATOR.md](docs/CALCULATOR.md).
+
+## 5f. Thuso – the assistant, WhatsApp, online and offline (v1.32)
+
+**✦ Thuso** on every screen explains how to do things in S-ERP, helps set it up for the kind of business, does everyday jobs (re-order drafts, payment reminders, the business brief – now or on a schedule; you confirm every change) and tells you what it notices in the figures. It works without an AI model; with Claude connected (*Assistant → Settings*) it holds real conversations. Linked staff can use it on **WhatsApp**. See [docs/ASSISTANT.md](docs/ASSISTANT.md).
+
+*Settings → Online access* puts S-ERP online through a **Cloudflare Tunnel** (S-ERP runs `cloudflared` itself). Tills in the browser **keep selling offline** and send the sales when the connection is back. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+## 5g. Hosted on Oracle Cloud (v1.33)
+
+One command puts S-ERP on an Oracle Cloud Always Free server (or any Ubuntu server) with an https address – a free `sslip.io` or `duckdns.org` name, your own domain, or a Cloudflare Tunnel – with daily backups. See [docs/ORACLE-CLOUD.md](docs/ORACLE-CLOUD.md).
+
 ## 6. Running from source / headless server
 
 ```bash

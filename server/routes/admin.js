@@ -218,6 +218,14 @@ priv.get('/audit', auth.requirePerm('settings'), ah(async (req, res) => {
   res.json(await db.query('SELECT a.*, u.name user_name FROM audit_log a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 300'));
 }));
 
+// Online access: Cloudflare Tunnel (S-ERP runs and watches cloudflared)
+const tunnel = require('../services/tunnel');
+priv.use('/tunnel', (req, res, next) => { tunnel.setApp(req.app); next(); });
+priv.get('/tunnel', auth.requirePerm('settings'), ah(async (req, res) => res.json(await tunnel.status())));
+priv.put('/tunnel', auth.requirePerm('settings'), ah(async (req, res) => res.json(await tunnel.save(req.body || {}))));
+priv.post('/tunnel/install', auth.requirePerm('settings'), ah(async (req, res) => { await tunnel.install(); res.json(await tunnel.status()); }));
+priv.post('/tunnel/restart', auth.requirePerm('settings'), ah(async (req, res) => { await tunnel.stop(); await tunnel.start(); res.json(await tunnel.status()); }));
+
 // Store setup guide
 priv.get('/setup-guide', auth.requirePerm('settings'), ah(async (req, res) => res.json(await require('../services/guide').guide())));
 priv.put('/setup-guide', auth.requirePerm('settings'), ah(async (req, res) => res.json(await require('../services/guide').save(req.body || {}))));

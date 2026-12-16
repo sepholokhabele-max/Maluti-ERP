@@ -1,4 +1,4 @@
-# S-ERP web version: app + MySQL 8. Put HTTPS in front of it (Caddy, nginx or your host's load balancer).
+# S-ERP web version: app + MySQL 8. Put it online with the Cloudflare Tunnel profile (recommended) or HTTPS in front (Caddy, nginx, a load balancer).
 #   1. copy .env.example to .env and change the passwords and the address
 #   2. docker compose up -d
 #   3. open https://<your address> – the first-run wizard starts
@@ -34,6 +34,27 @@ services:
       TZ: Africa/Maseru
     ports: [ "127.0.0.1:8069:8069" ]
     volumes: [ "appdata:/data" ]
+  # daily database backup into ./backups (30 kept). Restore: deploy/oracle/restore.sh <file>
+  backup:
+    image: mysql:8.4
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      MYSQL_PWD: ${DB_ROOT_PASSWORD}
+      BACKUP_KEEP: ${BACKUP_KEEP:-30}
+      TZ: Africa/Maseru
+    volumes: [ "./backups:/backups" ]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          f=/backups/maluti-$$(date +%Y%m%d-%H%M).sql
+          if mysqldump -h db -uroot --single-transaction --routines --triggers --events --set-gtid-purged=OFF maluti_erp > $$f.part; then
+            mv $$f.part $$f && (gzip -f $$f 2>/dev/null || true) && echo "backup saved $$f"
+          else rm -f $$f.part; echo "backup FAILED"; fi
+          ls -1t /backups/maluti-*.sql* 2>/dev/null | tail -n +$$(($$BACKUP_KEEP + 1)) | xargs -r rm -f
+          sleep 86400
+        done
   # optional: automatic HTTPS. Start with: docker compose --profile https up -d   (needs PUBLIC_DOMAIN in .env and ports 80/443 open)
   caddy:
     image: caddy:2
@@ -42,8 +63,19 @@ services:
     depends_on: [app]
     ports: [ "80:80", "443:443" ]
     command: caddy reverse-proxy --from ${PUBLIC_DOMAIN:-localhost} --to app:8069
-    volumes: [ "caddydata:/data" ]
+    volumes: [ "caddydata:/data", "caddyconfig:/config" ]
+  # optional: Cloudflare Tunnel – S-ERP online at https://<your address> with no open ports. Start with: docker compose --profile tunnel up -d
+  # (needs TUNNEL_TOKEN in .env; in the Cloudflare dashboard point the public hostname at http://app:8069)
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on: [app]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
 volumes:
   dbdata: {}
   appdata: {}
   caddydata: {}
+  caddyconfig: {}

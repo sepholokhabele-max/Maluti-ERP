@@ -8,6 +8,8 @@ const { requirePerm, can } = require('../auth');
 const { ah, bad, today } = require('../util');
 
 const r = express.Router();
+// guests ordering from their tables: alerts for the waiters (accept / decline / done)
+r.use(require('./guest').till);
 
 r.get('/terminals', ah(async (req, res) => {
   res.json(await db.query(`SELECT t.*, (SELECT s.id FROM pos_sessions s WHERE s.terminal_id = t.id AND s.status = 'open' ORDER BY s.id DESC LIMIT 1) open_session_id
@@ -40,7 +42,7 @@ r.get('/catalog', ah(async (req, res) => {
     ops: Object.entries(smartel.OPS).map(([code, o]) => ({ code, name: o.name, name_st: o.st, fields: o.fields, need: o.need, otp: !!o.otp, pin: !!o.pin, cash: o.cash })), billers: smartel.BILLERS } : { enabled: false };
   // the old direct My Wallet VAS plugin is replaced by the Smartel adapter (never call MyWallet directly)
   const vasOut = sm.enabled ? vas.filter(v => !/my ?wallet/i.test(`${v.plugin_id} ${v.plugin_name}`)) : vas;
-  res.json({ categories, products, methods: methods.filter(m => !String(m.plugin_id || '').startsWith('smartel:') || smTerm), company, vas: vasOut, pos: posSettings, butchery: butchery.enabled ? butchery : { enabled: false }, price_rules, smartel: smartelInfo, mywallet: await require('../services/mywallet').catalogInfo() });
+  res.json({ categories, products, methods: methods.filter(m => !String(m.plugin_id || '').startsWith('smartel:') || smTerm), company, vas: vasOut, pos: posSettings, butchery: butchery.enabled ? butchery : { enabled: false }, price_rules, smartel: smartelInfo, mywallet: await require('../services/mywallet').catalogInfo(), guest: { enabled: !!(await require('../services/guest').settings(true)).enabled } });
 }));
 
 // ---- sessions ----
@@ -75,7 +77,8 @@ r.get('/floors', ah(async (req, res) => {
   const floors = await db.query('SELECT * FROM floors ORDER BY sort_order, id');
   const tables = await db.query(
     `SELECT t.*, o.id order_id, o.total order_total, o.guests, o.created_at order_opened, u.name waiter,
-       (SELECT COUNT(*) FROM order_lines l WHERE l.order_id = o.id AND l.kitchen_status = 'ready') ready_items
+       (SELECT COUNT(*) FROM order_lines l WHERE l.order_id = o.id AND l.kitchen_status = 'ready') ready_items,
+       (SELECT COUNT(*) FROM guest_requests g WHERE g.table_id = t.id AND g.status IN ('new','info') AND g.created_at > DATE_SUB(NOW(), INTERVAL 1 DAY)) guest_alerts
      FROM restaurant_tables t
      LEFT JOIN orders o ON o.table_id = t.id AND o.status = 'open'
      LEFT JOIN users u ON u.id = o.user_id
@@ -127,6 +130,10 @@ r.post('/orders/:id/send', ah(async (req, res) => {
 }));
 r.post('/orders/:id/pay', ah(async (req, res) => {
   await require('../services/activation').assertCanSell();
+  if (req.body.rev !== undefined && req.body.rev !== null) {
+    const cur = await db.one('SELECT rev FROM orders WHERE id = ?', [req.params.id]);
+    if (cur && Number(cur.rev) !== Number(req.body.rev)) throw Object.assign(new Error('The bill changed (the guest at the table added items) – it has been reloaded. Check the total and take payment again.'), { status: 409 });
+  }
   const out = await db.tx(async c => {
     const o = await pos.payOrder(c, req.user, Number(req.params.id), req.body);
     o.smartel = await smartel.afterSale(c, req.user, o.order_id, req.body, o);
@@ -137,14 +144,50 @@ r.post('/orders/:id/pay', ah(async (req, res) => {
   res.json({ ...out, order: await db.tx(c => pos.getOrder(c, out.order_id)) });
 }));
 // Retail one-shot checkout: create + pay
+/** an offline sale keeps the time it was really made (for the day's reports and the books), if that is believable */
+async function offlineTimes(c, orderId, ref, at) {
+  await c.query('UPDATE orders SET client_ref = ? WHERE id = ?', [ref, orderId]);
+  const t = at ? new Date(at) : null;
+  if (!t || isNaN(t) || t > new Date(Date.now() + 5 * 60000) || t < new Date(Date.now() - 14 * 86400000)) return;
+  const p = n => String(n).padStart(2, '0');
+  const local = `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}`;
+  await c.query('UPDATE orders SET offline_at = ?, paid_at = ?, created_at = ? WHERE id = ?', [local, local, local, orderId]);
+  await c.query('UPDATE payments SET created_at = ? WHERE order_id = ?', [local, orderId]);
+  const lock = await require('../services/accounting').lockDate(c);
+  if (!lock || local.slice(0, 10) > lock) await c.query(`UPDATE journal_entries SET entry_date = ? WHERE source_type = 'pos_order' AND source_id = ?`, [local.slice(0, 10), orderId]);
+}
+
 r.post('/checkout', ah(async (req, res) => {
   await require('../services/activation').assertCanSell();
-  const out = await db.tx(async c => {
-    const id = await pos.saveOrder(c, req.user, req.body);
-    const o = await pos.payOrder(c, req.user, id, req.body);
-    o.smartel = await smartel.afterSale(c, req.user, id, req.body, o);
-    return o;
-  });
+  // a sale made while the till was offline arrives later with its own reference: never book it twice
+  const ref = req.body.client_ref ? String(req.body.client_ref).slice(0, 40) : null;
+  if (ref) {
+    const prev = await db.one('SELECT id, paid_total, total FROM orders WHERE client_ref = ?', [ref]);
+    if (prev) return res.json({ order_id: prev.id, duplicate: true, change: 0, order: await db.tx(c => pos.getOrder(c, prev.id)) });
+  }
+  let out;
+  try {
+    out = await db.tx(async c => {
+      const body = { ...req.body };
+      if (ref) {
+        // the session may have been closed by a manager while this till was offline: use the till's open session
+        const s = await c.one(`SELECT id FROM pos_sessions WHERE id = ? AND status = 'open'`, [body.session_id || 0]);
+        if (!s) {
+          const alt = await c.one(`SELECT id FROM pos_sessions WHERE status = 'open' AND (terminal_id = ? OR user_id = ?) ORDER BY terminal_id = ? DESC, id DESC LIMIT 1`, [body.terminal_id || 0, req.user.id, body.terminal_id || 0]);
+          if (!alt) throw bad('The cashier session of this offline sale is closed and no session is open on this till – open a session, then sync again');
+          body.session_id = alt.id;
+        }
+      }
+      const id = await pos.saveOrder(c, req.user, body);
+      const o = await pos.payOrder(c, req.user, id, body);
+      if (ref) await offlineTimes(c, id, ref, body.offline_at);
+      o.smartel = await smartel.afterSale(c, req.user, id, body, o);
+      return o;
+    });
+  } catch (e) {
+    if (ref && e.code === 'ER_DUP_ENTRY') { const prev = await db.one('SELECT id FROM orders WHERE client_ref = ?', [ref]); if (prev) return res.json({ order_id: prev.id, duplicate: true, change: 0, order: await db.tx(c => pos.getOrder(c, prev.id)) }); }
+    throw e;
+  }
   if (out.smartel) smartel.pushSoon();
   delete out.lots;
   res.json({ ...out, order: await db.tx(c => pos.getOrder(c, out.order_id)) });

@@ -16,9 +16,10 @@ const { HttpError } = require('./util');
  * mode: 'desktop' (the app on one PC), 'office' (the desktop app serving the office), 'server' (server edition), 'docker'
  * tls: { cert, key } or { pfx, passphrase } (file contents) – serve HTTPS directly; httpRedirectPort: also answer on http and send people to https
  */
-async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, embeddedDb = null, pluginDirs = [], publicDir, mode = null, tls = null, httpRedirectPort = null, backups = false } = {}) {
+async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, embeddedDb = null, pluginDirs = [], publicDir, mode = null, tls = null, httpRedirectPort = null, backups = false, dataDir = null } = {}) {
   const app = express();
   app.locals.configStore = configStore || null;
+  app.locals.dataDir = dataDir || process.env.MALUTI_DATA_DIR || require('path').join(require('os').homedir(), '.maluti-erp');
   app.locals.embeddedDb = embeddedDb;
   // hosted behind a reverse proxy (nginx / Caddy / a cloud load balancer): real client IPs and https links
   // By default only a proxy or secure tunnel on this same machine (Caddy, IIS, cloudflared) is believed about the visitor's address,
@@ -34,12 +35,13 @@ async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, emb
     if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=15552000');
     next();
   });
-  app.use(express.json({ limit: '12mb' }));
+  // Meta's WhatsApp webhook is checked against the exact bytes it sent, so keep them for that one path
+  app.use(express.json({ limit: '12mb', verify: (req, res, buf) => { if (req.url.startsWith('/api/whatsapp/')) req.rawBody = buf; } }));
 
   // Allow other tills/tablets on the LAN to use the browser UI against this server
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Guest-Token');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
@@ -54,6 +56,10 @@ async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, emb
     res.json(M.TYPES.map(({ key, name, icon, desc, modules }) => ({ key, name, icon, desc, apps: (modules || []).map(k => names[k]).filter(Boolean) }))); });
   app.use('/api/collect/v1', require('./routes/paypartners').pub); // payment partners' collections API: own API-key auth, before login
   app.use('/api', (req, res, next) => db.isConnected() ? next() : next(new HttpError(503, 'Database not configured')));
+  // guests at the tables (guest Wi-Fi and ordering): their own sign-in, before the staff login
+  app.use('/api/guest', require('./routes/guest').pub);
+  // WhatsApp Business webhook (Meta signs every call with the app secret), before the staff login
+  app.use('/api', require('./routes/assistant').pub);
   app.use('/api', auth.requireAuth);
   // activity log: every change made through the API (who, what, when, from where, result) – passwords never stored
   app.use('/api', (req, res, next) => {
@@ -82,6 +88,7 @@ async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, emb
   app.use('/api/butchery', require('./routes/butchery'));
   app.use('/api/bar', require('./routes/bar'));
   app.use('/api', require('./routes/sales'));
+  app.use('/api', require('./routes/calculator'));
   app.use('/api', require('./routes/finance').router);
   app.use('/api', require('./routes/attendance').router);
   app.use('/api', require('./routes/locations'));
@@ -111,19 +118,24 @@ async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, emb
   app.use('/api', require('./routes/financeplus'));
   app.use('/api', require('./routes/governance'));
   app.use('/api', require('./routes/portal').router);
+  app.use('/api', require('./routes/guest').admin);
   app.use('/api', require('./routes/i18n').router);
   app.use('/api', require('./routes/importer'));
   app.use('/api', require('./routes/master'));
   app.use('/api', require('./routes/business'));
+  app.use('/api', require('./routes/assistant').router);
 
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
   app.use(require('./routes/public-receipt'));
   app.use(require('./routes/portal').pub);
+  app.use(require('./routes/guest').page); // /t/<table code> → the guest page for that table
   app.use(require('./routes/procurement').pub); // supplier bid portal /s/<token> and public tender notices /tenders
   // service worker carries the app version so an update replaces the cached screens
   app.get('/sw.js', (req, res) => {
     const f = require('fs').readFileSync(path.join(publicDir || path.join(__dirname, '..', 'public'), 'sw.js'), 'utf8');
-    res.type('application/javascript').set('Cache-Control', 'no-cache').send(f.replace('__VERSION__', require('../package.json').version));
+    const pub = publicDir || path.join(__dirname, '..', 'public');
+    const files = require('fs').readdirSync(path.join(pub, 'js')).filter(x => x.endsWith('.js')).map(x => 'js/' + x);
+    res.type('application/javascript').set('Cache-Control', 'no-cache').send(f.replace('__VERSION__', require('../package.json').version).replace('__FILES__', JSON.stringify(files)));
   });
   app.use(express.static(publicDir || path.join(__dirname, '..', 'public')));
 
@@ -142,6 +154,9 @@ async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, emb
   // RSL Lekuka e-invoicing: send waiting documents, ping, close fiscal days, renew the certificate (every minute)
   require('./services/lekuka').startScheduler();
   require('./services/mywallet').startScheduler();
+  require('./services/guest').startScheduler();
+  // the assistant: scheduled jobs (brief, reminders, re-order drafts) and the daily log of insights
+  require('./routes/assistant').startScheduler(app);
   // seal new journal entries into the audit hash chain every two minutes (tamper evidence)
   setInterval(() => { if (db.isConnected()) require('./services/audit').seal().catch(e => console.error('[audit] seal:', e.message)); }, 120000).unref();
 
@@ -151,6 +166,8 @@ async function start({ port = 8069, host = '0.0.0.0', dbConfig, configStore, emb
       await db.migrate();
       await require('./services/stock').syncLocations(db).catch(e => console.error('[stock] location sync:', e.message));
       await mailer.schedule();
+      // Cloudflare Tunnel: back online by itself after a restart
+      require('./services/tunnel').boot(app);
       // recurring contract invoices: shortly after start and then every hour
       const runContracts = () => require('./routes/property').escalate().catch(e => console.error('[rent]', e.message)).then(() => require('./routes/growth').runDue(null)).catch(e => console.error('[contracts]', e.message))
         .then(() => require('./routes/reminders').runAuto()).catch(e => console.error('[reminders]', e.message));
